@@ -53,6 +53,22 @@ def create_flashinfer_backend(runner):
         return FlashInferMLAAttnBackend(runner)
 
 
+@register_attention_backend("sparseflashinfer")
+def create_sparse_flashinfer_backend(runner):
+    if runner.use_mla_backend:
+        raise ValueError(
+            "sparseflashinfer backend currently supports MHA models only."
+        )
+
+    from sglang.srt.layers.attention.sparseflashinfer_backend import (
+        SparseFlashInferAttnBackend,
+    )
+
+    return SparseFlashInferAttnBackend(
+        runner, init_new_workspace=runner.init_new_workspace
+    )
+
+
 @register_attention_backend("trtllm_mla")
 def create_trtllm_mla_backend(runner):
     if not runner.use_mla_backend:

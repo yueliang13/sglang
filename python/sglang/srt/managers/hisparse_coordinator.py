@@ -9,10 +9,14 @@ from sglang.srt.managers.schedule_batch import Req
 from sglang.srt.mem_cache.hisparse_memory_pool import (
     DeepSeekV4HiSparseTokenToKVPoolAllocator,
     DeepSeekV4SingleKVPoolHost,
+    HiSparseMHATokenToKVPool,
     HiSparseNSATokenToKVPool,
     HiSparseTokenToKVPoolAllocator,
 )
-from sglang.srt.mem_cache.memory_pool_host import MLATokenToKVPoolHost
+from sglang.srt.mem_cache.memory_pool_host import (
+    MHATokenToKVPoolHost,
+    MLATokenToKVPoolHost,
+)
 from sglang.srt.utils import get_device_module
 
 device_module = get_device_module()
@@ -77,17 +81,31 @@ class HiSparseCoordinator:
             assert isinstance(
                 self.token_to_kv_pool_allocator, HiSparseTokenToKVPoolAllocator
             )
-            self.mem_pool_device: HiSparseNSATokenToKVPool = (
+            self.mem_pool_device: HiSparseNSATokenToKVPool | HiSparseMHATokenToKVPool = (
                 self.token_to_kv_pool_allocator.get_kvcache()
             )
-            self.mem_pool_host = MLATokenToKVPoolHost(
-                device_pool=self.mem_pool_device,
-                host_to_device_ratio=host_to_device_ratio,
-                host_size=0,
-                page_size=1,
-                layout="layer_first",
-                override_kv_cache_dim=self.mem_pool_device.kv_cache_dim,
-            )
+            if isinstance(self.mem_pool_device, HiSparseMHATokenToKVPool):
+                self.mem_pool_host = MHATokenToKVPoolHost(
+                    device_pool=self.mem_pool_device,
+                    host_to_device_ratio=host_to_device_ratio,
+                    host_size=0,
+                    page_size=1,
+                    layout="layer_first",
+                )
+            elif isinstance(self.mem_pool_device, HiSparseNSATokenToKVPool):
+                self.mem_pool_host = MLATokenToKVPoolHost(
+                    device_pool=self.mem_pool_device,
+                    host_to_device_ratio=host_to_device_ratio,
+                    host_size=0,
+                    page_size=1,
+                    layout="layer_first",
+                    override_kv_cache_dim=self.mem_pool_device.kv_cache_dim,
+                )
+            else:
+                raise TypeError(
+                    "Unsupported HiSparse device pool: "
+                    f"{type(self.mem_pool_device).__name__}"
+                )
             self.item_size_bytes = self.mem_pool_host.token_stride_size
 
         max_num_req_slots = req_to_token_pool.req_to_token.shape[0]
@@ -200,6 +218,13 @@ class HiSparseCoordinator:
         )
 
         prefill_len = len(device_indices)
+        if isinstance(self.mem_pool_device, HiSparseMHATokenToKVPool):
+            logger.error(
+                "MHA HiSparse staging start: req=%s req_pool_idx=%d tokens=%d",
+                req.rid,
+                req.req_pool_idx,
+                prefill_len,
+            )
         host_indices = self.mem_pool_host.alloc(prefill_len)
         if host_indices is None:
             logger.error(
@@ -231,6 +256,12 @@ class HiSparseCoordinator:
                 device_indices.record_stream(self.write_staging_stream)
 
         self.ack_staging_queue.append(HiSparseAct(start_event, finish_event, req))
+        if isinstance(self.mem_pool_device, HiSparseMHATokenToKVPool):
+            logger.error(
+                "MHA HiSparse staging queued: req=%s pending=%d",
+                req.rid,
+                len(self.ack_staging_queue),
+            )
 
     def admit_request_direct(self, req: Req) -> None:
         """Direct-to-host path: KV data already resides in host pool via RDMA.
@@ -331,6 +362,14 @@ class HiSparseCoordinator:
         self.req_device_buffer_token_locs[:, req.req_pool_idx, :alloc_size] = (
             buffer_indices[:alloc_size]
         )
+        if isinstance(self.mem_pool_device, HiSparseMHATokenToKVPool):
+            logger.error(
+                "MHA HiSparse device buffer allocated: req=%s "
+                "allocated_len=%d slots=%d",
+                req.rid,
+                allocated_len,
+                alloc_size,
+            )
 
     def _grow_device_buffers(
         self,
@@ -435,6 +474,12 @@ class HiSparseCoordinator:
             req.hisparse_staging = False
             finish_count -= 1
             ready_reqs.append(req)
+            if isinstance(self.mem_pool_device, HiSparseMHATokenToKVPool):
+                logger.error(
+                    "MHA HiSparse staging ready: req=%s device_buffer_slots=%d",
+                    req.rid,
+                    int(self.req_device_buffer_size[req.req_pool_idx]),
+                )
         return ready_reqs
 
     def map_last_loc_to_buffer(
@@ -801,3 +846,158 @@ class HiSparseCoordinator:
             num_real_reqs=self.num_real_reqs,
         )
         return top_k_indices
+
+
+class MHAHiSparseCoordinator(HiSparseCoordinator):
+    """HiSparse coordinator skeleton for MHA KV layout.
+
+    This class reuses the token-wise lifecycle from HiSparseCoordinator by forcing
+    compress_ratio to 1. Sparse MHA specific swap-in and attention metadata still
+    need a dedicated implementation.
+    """
+
+    def __init__(
+        self,
+        req_to_token_pool: ReqToTokenPool,
+        token_to_kv_pool_allocator: HiSparseTokenToKVPoolAllocator,
+        top_k: int,
+        device_buffer_size: int,
+        device: str,
+        tp_group,
+        host_to_device_ratio: int = 2,
+    ):
+        top_k = 1024
+        super().__init__(
+            req_to_token_pool=req_to_token_pool,
+            token_to_kv_pool_allocator=token_to_kv_pool_allocator,
+            top_k=top_k,
+            device_buffer_size=device_buffer_size,
+            device=device,
+            tp_group=tp_group,
+            host_to_device_ratio=host_to_device_ratio,
+        )
+        logger.error("MHA HiSparse coordinator initialized with top_k=%d", self.top_k)
+        if not isinstance(self.mem_pool_device, HiSparseMHATokenToKVPool):
+            raise TypeError(
+                "MHAHiSparseCoordinator requires HiSparseMHATokenToKVPool, got "
+                f"{type(self.mem_pool_device).__name__}"
+            )
+        if self.compress_ratio != 1:
+            raise NotImplementedError(
+                "MHAHiSparseCoordinator currently assumes token-wise KV "
+                "without NSA-style compression."
+            )
+
+    def swap_in_selected_pages(
+        self,
+        req_pool_indices: torch.Tensor,
+        seq_lens: torch.Tensor,
+        top_k_result: torch.Tensor,
+        layer_id: int,
+    ) -> torch.Tensor:
+        """PyTorch reference implementation of MHA KV swap-in."""
+        num_reqs = req_pool_indices.size(0)
+        top_k_device_locs = self.top_k_device_locs_buffer[:num_reqs]
+        top_k_device_locs.fill_(-1)
+
+        host_k = self.mem_pool_host.k_buffer[layer_id]
+        host_v = self.mem_pool_host.v_buffer[layer_id]
+        device_k = self.mem_pool_device.k_buffer[layer_id]
+        device_v = self.mem_pool_device.v_buffer[layer_id]
+
+        for batch_idx in range(num_reqs):
+            req_idx = int(req_pool_indices[batch_idx].item())
+            seq_len = int(seq_lens[batch_idx].item())
+            selected_tokens = top_k_result[batch_idx]
+            valid_mask = (selected_tokens >= 0) & (selected_tokens < seq_len)
+            valid_positions = torch.nonzero(valid_mask, as_tuple=False).flatten()
+
+            buffer_locs = self.req_device_buffer_token_locs[layer_id, req_idx]
+            if seq_len <= self.device_buffer_size:
+                token_positions = selected_tokens[valid_positions].to(torch.long)
+                top_k_device_locs[batch_idx, valid_positions] = buffer_locs[
+                    token_positions
+                ]
+                logger.error(
+                    "MHA HiSparse swap-in fast path: layer=%d req_pool_idx=%d "
+                    "seq_len=%d selected=%d",
+                    layer_id,
+                    req_idx,
+                    seq_len,
+                    valid_positions.numel(),
+                )
+                continue
+
+            buffer_tokens = self.req_device_buffer_tokens[layer_id, req_idx]
+            lru = self.lru_slots[layer_id, req_idx]
+            newest_token = seq_len - 1
+            newest_slot = self.device_buffer_size
+
+            selected_to_slot = {}
+            for output_pos in valid_positions.tolist():
+                token = int(selected_tokens[output_pos].item())
+                if token == newest_token:
+                    top_k_device_locs[batch_idx, output_pos] = buffer_locs[
+                        newest_slot
+                    ]
+                else:
+                    selected_to_slot.setdefault(token, []).append(output_pos)
+
+            hit_slots = []
+            hit_tokens = set()
+            lru_order = lru.tolist()
+            for slot in lru_order:
+                token = int(buffer_tokens[slot].item())
+                output_positions = selected_to_slot.get(token)
+                if output_positions is None:
+                    continue
+                hit_slots.append(slot)
+                hit_tokens.add(token)
+                for output_pos in output_positions:
+                    top_k_device_locs[batch_idx, output_pos] = buffer_locs[slot]
+
+            miss_tokens = [
+                token for token in selected_to_slot if token not in hit_tokens
+            ]
+            logger.error(
+                "MHA HiSparse swap-in: layer=%d req_pool_idx=%d seq_len=%d "
+                "selected=%d hits=%d misses=%d",
+                layer_id,
+                req_idx,
+                seq_len,
+                valid_positions.numel(),
+                len(hit_tokens),
+                len(miss_tokens),
+            )
+            hit_slot_set = set(hit_slots)
+            evictable_slots = [slot for slot in lru_order if slot not in hit_slot_set]
+            if len(miss_tokens) > len(evictable_slots):
+                raise RuntimeError(
+                    "MHA HiSparse device buffer is too small for selected tokens: "
+                    f"{len(miss_tokens)} misses, {len(evictable_slots)} slots"
+                )
+
+            loaded_slots = []
+            for token, slot in zip(miss_tokens, evictable_slots):
+                host_loc = int(self.req_to_host_pool[req_idx, token].item())
+                device_loc = int(buffer_locs[slot].item())
+                if host_loc < 0:
+                    raise RuntimeError(
+                        f"MHA HiSparse token {token} has no host KV slot"
+                    )
+
+                device_k[device_loc].copy_(host_k[host_loc], non_blocking=True)
+                device_v[device_loc].copy_(host_v[host_loc], non_blocking=True)
+                buffer_tokens[slot] = token
+                loaded_slots.append(slot)
+                for output_pos in selected_to_slot[token]:
+                    top_k_device_locs[batch_idx, output_pos] = device_loc
+
+            loaded_slot_set = set(loaded_slots)
+            stale_slots = [
+                slot for slot in evictable_slots if slot not in loaded_slot_set
+            ]
+            new_lru = stale_slots + loaded_slots + hit_slots
+            lru.copy_(torch.tensor(new_lru, dtype=lru.dtype, device=lru.device))
+
+        return top_k_device_locs

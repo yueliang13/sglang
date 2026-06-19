@@ -157,6 +157,7 @@ ATTENTION_BACKEND_CHOICES = [
     "fa3",
     "fa4",
     "flashinfer",
+    "sparseflashinfer",
     "flashmla",
     "trtllm_mla",
     "tokenspeed_mla",

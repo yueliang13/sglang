@@ -20,6 +20,7 @@ from sglang.srt.mem_cache.allocator import (
 from sglang.srt.mem_cache.deepseek_v4_memory_pool import DeepSeekV4TokenToKVPool
 from sglang.srt.mem_cache.hisparse_memory_pool import (
     DeepSeekV4HiSparseTokenToKVPoolAllocator,
+    HiSparseMHATokenToKVPool,
     HiSparseNSATokenToKVPool,
     HiSparseTokenToKVPoolAllocator,
 )
@@ -614,6 +615,10 @@ class ModelRunnerKVCacheMixin:
                 )
             else:
                 if is_float4_e2m1fn_x2(self.kv_cache_dtype):
+                    if self.enable_hisparse:
+                        raise NotImplementedError(
+                            "HiSparse MHA does not support FP4 KV cache yet."
+                        )
                     self.token_to_kv_pool = MHATokenToKVPoolFP4(
                         self.max_total_num_tokens,
                         page_size=self.page_size,
@@ -635,9 +640,13 @@ class ModelRunnerKVCacheMixin:
                     )
                 else:
                     pool_cls = (
-                        NoOpMHATokenToKVPool
-                        if self.server_args.prefill_only_disable_kv_cache
-                        else MHATokenToKVPool
+                        HiSparseMHATokenToKVPool
+                        if self.enable_hisparse
+                        else (
+                            NoOpMHATokenToKVPool
+                            if self.server_args.prefill_only_disable_kv_cache
+                            else MHATokenToKVPool
+                        )
                     )
                     self.token_to_kv_pool = pool_cls(
                         self.max_total_num_tokens,

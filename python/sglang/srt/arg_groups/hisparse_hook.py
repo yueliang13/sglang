@@ -34,6 +34,15 @@ def apply_hisparse_nsa_backend_defaults(
     if not server_args.enable_hisparse:
         return False
 
+    from sglang.srt.configs.model_config import (
+        is_deepseek_nsa,
+        is_deepseek_v4,
+    )
+
+    hf_config = server_args.get_model_config().hf_config
+    if not (is_deepseek_nsa(hf_config) or is_deepseek_v4(hf_config)):
+        return False
+
     backend = _hisparse_default_backend(kv_cache_dtype)
     if not user_set_prefill:
         server_args.nsa_prefill_backend = backend
@@ -58,9 +67,11 @@ def validate_hisparse(server_args: "ServerArgs") -> None:
 
     hf_config = server_args.get_model_config().hf_config
     is_v4_hisparse = is_deepseek_v4(hf_config)
-    assert is_deepseek_nsa(hf_config) or is_v4_hisparse, (
-        "--enable-hisparse is only supported for DSA (DeepSeek Sparse Attention) "
-        "models (e.g., DeepSeek V3.2, GLM-5) and DeepSeek V4 now. "
+    is_nsa_hisparse = is_deepseek_nsa(hf_config)
+    is_mha_hisparse = not server_args.use_mla_backend()
+    assert is_nsa_hisparse or is_v4_hisparse or is_mha_hisparse, (
+        "--enable-hisparse is supported for DSA (DeepSeek Sparse Attention) "
+        "models, DeepSeek V4, or plain MHA models. "
     )
 
     assert (
@@ -70,6 +81,17 @@ def validate_hisparse(server_args: "ServerArgs") -> None:
     # DSv4 hisparse handles its own dtype/backend pairing elsewhere; the dtype-
     # aware checks below only apply to the DSA hisparse path.
     if is_v4_hisparse:
+        return
+
+    if is_mha_hisparse:
+        if server_args.kv_cache_dtype == "bf16":
+            server_args.kv_cache_dtype = "bfloat16"
+        if server_args.kv_cache_dtype not in ("bfloat16", "auto"):
+            raise ValueError(
+                f"HiSparse MHA currently requires bfloat16 KV cache, "
+                f"but got --kv-cache-dtype={server_args.kv_cache_dtype}. "
+                f"Please use --kv-cache-dtype=bfloat16 or auto."
+            )
         return
 
     if server_args.kv_cache_dtype not in ("bfloat16", "auto", "fp8_e4m3"):

@@ -16,7 +16,7 @@ from sglang.srt.mem_cache.deepseek_v4_memory_pool import (
     DeepSeekV4TokenToKVPool,
     HiSparseC4DevicePool,
 )
-from sglang.srt.mem_cache.memory_pool import NSATokenToKVPool
+from sglang.srt.mem_cache.memory_pool import MHATokenToKVPool, NSATokenToKVPool
 from sglang.srt.utils import is_cuda, is_hip
 from sglang.srt.utils.common import get_num_new_pages
 
@@ -135,6 +135,96 @@ class HiSparseNSATokenToKVPool(NSATokenToKVPool):
         raise NotImplementedError("HiSparseDevicePool does not support load_cpu_copy")
 
 
+class HiSparseMHATokenToKVPool(MHATokenToKVPool):
+    """MHA device KV pool wrapper for HiSparse logical-to-device slot mapping."""
+    def __init__(
+        self,
+        size: int,
+        page_size: int,
+        dtype: torch.dtype,
+        head_num: int,
+        head_dim: int,
+        layer_num: int,
+        device: str,
+        enable_memory_saver: bool,
+        v_head_dim: Optional[int] = None,
+        swa_head_num: Optional[int] = None,
+        swa_head_dim: Optional[int] = None,
+        swa_v_head_dim: Optional[int] = None,
+        start_layer: Optional[int] = None,
+        end_layer: Optional[int] = None,
+        enable_alt_stream: bool = True,
+        enable_kv_cache_copy: bool = False,
+    ):
+        super().__init__(
+            size,
+            page_size,
+            dtype,
+            head_num,
+            head_dim,
+            layer_num,
+            device,
+            enable_memory_saver,
+            v_head_dim,
+            swa_head_num,
+            swa_head_dim,
+            swa_v_head_dim,
+            start_layer,
+            end_layer,
+            enable_alt_stream,
+            enable_kv_cache_copy,
+        )
+
+    def register_mapping(self, full_to_hisparse_device_index_mapping: torch.Tensor):
+        self.full_to_hisparse_device_index_mapping = (
+            full_to_hisparse_device_index_mapping
+        )
+
+    def translate_loc_to_hisparse_device(self, full_indices: torch.Tensor):
+        return self.full_to_hisparse_device_index_mapping[full_indices].to(torch.int32)
+
+    def _translate_loc_to_hisparse_device(self, full_indices: torch.Tensor):
+        return self.full_to_hisparse_device_index_mapping[full_indices]
+
+    def translate_loc_from_full_to_hisparse_device(self, full_indices: torch.Tensor):
+        return self._translate_loc_to_hisparse_device(full_indices)
+
+    def translate_loc_from_full_to_compressed(self, full_indices: torch.Tensor):
+        return full_indices
+
+    def set_kv_buffer(
+        self,
+        layer: RadixAttention,
+        loc: torch.Tensor,
+        cache_k: torch.Tensor,
+        cache_v: torch.Tensor,
+        k_scale: Optional[float] = None,
+        v_scale: Optional[float] = None,
+        layer_id_override: Optional[int] = None,
+    ):
+        loc = self.translate_loc_to_hisparse_device(loc)
+        super().set_kv_buffer(
+            layer,
+            loc,
+            cache_k,
+            cache_v,
+            k_scale=k_scale,
+            v_scale=v_scale,
+            layer_id_override=layer_id_override,
+        )
+
+    def transfer_values_on_device(self, dst_indices, src_indices):
+        raise NotImplementedError(
+            "HiSparse MHA device-to-device KV transfer is not implemented yet"
+        )
+
+    def get_cpu_copy(self, indices, mamba_indices=None):
+        raise NotImplementedError("HiSparseDevicePool does not support get_cpu_copy")
+
+    def load_cpu_copy(self, kv_cache_cpu, indices, mamba_indices=None):
+        raise NotImplementedError("HiSparseDevicePool does not support load_cpu_copy")
+
+
 class HiSparseTokenToKVPoolAllocator(BaseTokenToKVPoolAllocator):
     def __init__(
         self,
@@ -142,7 +232,7 @@ class HiSparseTokenToKVPoolAllocator(BaseTokenToKVPoolAllocator):
         page_size: int,
         dtype: torch.dtype,
         device: torch.device,
-        kvcache: HiSparseNSATokenToKVPool,
+        kvcache: HiSparseNSATokenToKVPool | HiSparseMHATokenToKVPool,
         need_sort: bool,
         host_to_device_ratio: int = 2,
     ):
@@ -383,6 +473,120 @@ class HiSparseTokenToKVPoolAllocator(BaseTokenToKVPoolAllocator):
             self.hisparse_attn_allocator.available_size()
             <= self.hisparse_attn_allocator.size
         )
+
+
+class HeadWiseHiSparseTokenToKVPoolAllocator(HiSparseTokenToKVPoolAllocator):
+    """HiSparse allocator skeleton for head-wise logical-to-device mapping.
+
+    This keeps the logical allocator behavior from HiSparseTokenToKVPoolAllocator,
+    but changes the mapping table shape from [logical_idx] to
+    [kv_head_idx, logical_idx]. The actual head-wise physical slot allocation
+    policy is intentionally left unimplemented until the slot packing semantics
+    are fixed.
+    """
+
+    def __init__(
+        self,
+        size: int,
+        page_size: int,
+        dtype: torch.dtype,
+        device: torch.device,
+        kvcache: HiSparseMHATokenToKVPool,
+        need_sort: bool,
+        host_to_device_ratio: int = 2,
+    ):
+        self.kv_head_num = getattr(kvcache, "head_num", None)
+        if self.kv_head_num is None:
+            raise TypeError(
+                "HeadWiseHiSparseTokenToKVPoolAllocator requires a KV cache "
+                "with head_num, e.g. HiSparseMHATokenToKVPool."
+            )
+
+        super().__init__(
+            size=size,
+            page_size=page_size,
+            dtype=dtype,
+            device=device,
+            kvcache=kvcache,
+            need_sort=need_sort,
+            host_to_device_ratio=host_to_device_ratio,
+        )
+
+        self.full_to_hisparse_device_index_mapping = torch.cat(
+            [
+                torch.zeros(
+                    (self.kv_head_num, self._size_full + self.page_size),
+                    dtype=torch.int64,
+                    device=self.device,
+                ),
+                torch.full(
+                    (self.kv_head_num, 1),
+                    -1,
+                    dtype=torch.int64,
+                    device=self.device,
+                ),
+            ],
+            dim=1,
+        )
+        self.clear()
+        self._kvcache.register_mapping(
+            weakref.proxy(self.full_to_hisparse_device_index_mapping)
+        )
+
+    def alloc_extend(
+        self,
+        prefix_lens: torch.Tensor,
+        prefix_lens_cpu: torch.Tensor,
+        seq_lens: torch.Tensor,
+        seq_lens_cpu: torch.Tensor,
+        last_loc: torch.Tensor,
+        extend_num_tokens: int,
+    ):
+        raise NotImplementedError(
+            "Head-wise HiSparse alloc_extend requires a physical slot packing "
+            "policy for mapping[kv_head, logical_idx]."
+        )
+
+    def alloc_device_buffer(self, allocated_indices, need_size: int):
+        raise NotImplementedError(
+            "Head-wise HiSparse alloc_device_buffer requires a decision on "
+            "whether device buffers are per-head slots or packed virtual slots."
+        )
+
+    def get_last_loc_hisparse_device(self, last_locs: torch.Tensor):
+        raise NotImplementedError(
+            "Head-wise HiSparse latest-token mapping must define whether one "
+            "latest physical loc is shared across heads or returned per head."
+        )
+
+    def free_hisparse(self, free_indices: torch.Tensor):
+        # Head-wise mapping entries are not ownership records for physical slots.
+        # Physical virtual slots are owned by the request device buffer and must
+        # be released from that buffer as a whole.
+        self.full_to_hisparse_device_index_mapping[:, free_indices] = 0
+
+    def free(self, free_index: torch.Tensor):
+        if free_index.numel() == 0:
+            return
+        if self.is_not_in_free_group:
+            self.logical_attn_allocator.free(free_index)
+            self.free_hisparse(free_index)
+        else:
+            self.free_group.append(free_index)
+        assert (
+            self.logical_attn_allocator.available_size()
+            <= self.logical_attn_allocator.size
+        )
+
+    def clear(self):
+        self.logical_attn_allocator.clear()
+        self.hisparse_attn_allocator.clear()
+        if self.full_to_hisparse_device_index_mapping.ndim == 1:
+            self.full_to_hisparse_device_index_mapping[:-1].fill_(0)
+        else:
+            self.full_to_hisparse_device_index_mapping[:, :-1].fill_(0)
+        self.is_not_in_free_group = True
+        self.free_group = []
 
 
 class DeepSeekV4SingleKVPoolHost:

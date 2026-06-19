@@ -767,14 +767,28 @@ class ModelRunner(ModelRunnerKVCacheMixin):
             self.kernel_warmup()
             # Init hisparse coordinator (must happen before CUDA graph capture)
             if self.enable_hisparse:
-                from sglang.srt.managers.hisparse_coordinator import HiSparseCoordinator
+                from sglang.srt.managers.hisparse_coordinator import (
+                    HiSparseCoordinator,
+                    MHAHiSparseCoordinator,
+                )
+                from sglang.srt.mem_cache.hisparse_memory_pool import (
+                    HiSparseMHATokenToKVPool,
+                )
                 from sglang.srt.mem_cache.sparsity import parse_hisparse_config
 
                 hisparse_cfg = parse_hisparse_config(self.server_args)
                 hisparse_top_k = getattr(
                     self.model_config.hf_text_config, "index_topk", hisparse_cfg.top_k
                 )
-                self.hisparse_coordinator = HiSparseCoordinator(
+                coordinator_cls = (
+                    MHAHiSparseCoordinator
+                    if isinstance(
+                        self.token_to_kv_pool_allocator.get_kvcache(),
+                        HiSparseMHATokenToKVPool,
+                    )
+                    else HiSparseCoordinator
+                )
+                self.hisparse_coordinator = coordinator_cls(
                     req_to_token_pool=self.req_to_token_pool,
                     token_to_kv_pool_allocator=self.token_to_kv_pool_allocator,
                     top_k=hisparse_top_k,
