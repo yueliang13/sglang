@@ -7,6 +7,9 @@ import torch
 from sglang.srt.mem_cache.sparsity.algorithms.base_algorithm import BaseSparseAlgorithm
 from sglang.srt.mem_cache.sparsity.algorithms.deepseek_nsa import DeepSeekNSAAlgorithm
 from sglang.srt.mem_cache.sparsity.algorithms.quest_algorithm import QuestAlgorithm
+from sglang.srt.mem_cache.sparsity.algorithms.ivf_tokenwise_algorithm import (
+    IVFTokenWiseAlgorithm,
+)
 from sglang.srt.mem_cache.sparsity.algorithms.quest_headwise_algorithm import (
     QuestHeadWiseAlgorithm,
 )
@@ -29,6 +32,9 @@ _ALGORITHM_REGISTRY = {
         config, device, **kw
     ),
     "deepseek_nsa": lambda config, device, **kw: DeepSeekNSAAlgorithm(
+        config, device, **kw
+    ),
+    "ivf_tokenwise": lambda config, device, **kw: IVFTokenWiseAlgorithm(
         config, device, **kw
     ),
 }

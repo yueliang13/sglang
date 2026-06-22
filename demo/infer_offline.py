@@ -16,7 +16,7 @@ def main():
         enable_hisparse=True,
         disable_radix_cache=True,
         # disable_overlap_schedule=True,
-        hisparse_config='{"algorithm":"quest_headwise","optimal":true,"top_k":1440,"device_buffer_size":1440,"page_size":16,"sink_page_num":8}'
+        hisparse_config='{"algorithm":"quest_headwise","optimal":true,"top_k":2048,"device_buffer_size":2048,"page_size":16,"sink_page_num":8}'
         )
 
     prompts = [
