@@ -4,10 +4,14 @@ from sglang.srt.mem_cache.sparsity.algorithms.base_algorithm import (
 )
 from sglang.srt.mem_cache.sparsity.algorithms.deepseek_nsa import DeepSeekNSAAlgorithm
 from sglang.srt.mem_cache.sparsity.algorithms.quest_algorithm import QuestAlgorithm
+from sglang.srt.mem_cache.sparsity.algorithms.quest_headwise_algorithm import (
+    QuestHeadWiseAlgorithm,
+)
 
 __all__ = [
     "BaseSparseAlgorithm",
     "BaseSparseAlgorithmImpl",
     "DeepSeekNSAAlgorithm",
     "QuestAlgorithm",
+    "QuestHeadWiseAlgorithm",
 ]

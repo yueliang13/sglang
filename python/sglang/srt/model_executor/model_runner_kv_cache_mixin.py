@@ -20,6 +20,7 @@ from sglang.srt.mem_cache.allocator import (
 from sglang.srt.mem_cache.deepseek_v4_memory_pool import DeepSeekV4TokenToKVPool
 from sglang.srt.mem_cache.hisparse_memory_pool import (
     DeepSeekV4HiSparseTokenToKVPoolAllocator,
+    HeadWiseHiSparseTokenToKVPoolAllocator,
     HiSparseMHATokenToKVPool,
     HiSparseNSATokenToKVPool,
     HiSparseTokenToKVPoolAllocator,
@@ -726,8 +727,17 @@ class ModelRunnerKVCacheMixin:
                         )
 
                         hisparse_cfg = parse_hisparse_config(self.server_args)
+                        allocator_cls = (
+                            HeadWiseHiSparseTokenToKVPoolAllocator
+                            if hisparse_cfg.algorithm == "quest_headwise"
+                            else HiSparseTokenToKVPoolAllocator
+                        )
+                        logger.info(
+                            "Using HiSparse allocator: %s",
+                            allocator_cls.__name__,
+                        )
                         self.token_to_kv_pool_allocator = (
-                            HiSparseTokenToKVPoolAllocator(
+                            allocator_cls(
                                 self.max_total_num_tokens,
                                 page_size=self.page_size,
                                 dtype=self.kv_cache_dtype,

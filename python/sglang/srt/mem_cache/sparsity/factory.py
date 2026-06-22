@@ -7,6 +7,9 @@ import torch
 from sglang.srt.mem_cache.sparsity.algorithms.base_algorithm import BaseSparseAlgorithm
 from sglang.srt.mem_cache.sparsity.algorithms.deepseek_nsa import DeepSeekNSAAlgorithm
 from sglang.srt.mem_cache.sparsity.algorithms.quest_algorithm import QuestAlgorithm
+from sglang.srt.mem_cache.sparsity.algorithms.quest_headwise_algorithm import (
+    QuestHeadWiseAlgorithm,
+)
 from sglang.srt.mem_cache.sparsity.backend.backend_adaptor import (
     FlashAttentionAdaptor,
     NSABackendAdaptor,
@@ -22,13 +25,20 @@ _global_sparse_coordinator: Optional[SparseCoordinator] = None
 
 _ALGORITHM_REGISTRY = {
     "quest": lambda config, device, **kw: QuestAlgorithm(config, device, **kw),
+    "quest_headwise": lambda config, device, **kw: QuestHeadWiseAlgorithm(
+        config, device, **kw
+    ),
     "deepseek_nsa": lambda config, device, **kw: DeepSeekNSAAlgorithm(
         config, device, **kw
     ),
 }
 
 
-def _create_sparse_algorithm(
+def register_sparse_algorithm(name: str, factory) -> None:
+    _ALGORITHM_REGISTRY[name.lower()] = factory
+
+
+def create_sparse_algorithm(
     config: SparseConfig,
     device: torch.device,
     **kwargs,
@@ -63,8 +73,9 @@ def _parse_sparse_config(server_args) -> SparseConfig:
 
     Required fields with defaults: top_k (2048), device_buffer_size (2*top_k),
     host_to_device_ratio (2).
-    Optional fields (default None): algorithm, backend, min_sparse_prompt_len,
-    page_size. All remaining fields go to sparse_extra_config.
+    Optional fields: sink_page_num (default 0), algorithm, backend,
+    min_sparse_prompt_len, page_size. All remaining fields go to
+    sparse_extra_config.
     """
     extra_config_str = server_args.hisparse_config
     if extra_config_str is not None:
@@ -78,10 +89,15 @@ def _parse_sparse_config(server_args) -> SparseConfig:
     top_k = extra_config.pop("top_k", 2048)
     device_buffer_size = extra_config.pop("device_buffer_size", 2 * top_k)
     host_to_device_ratio = extra_config.pop("host_to_device_ratio", 2)
+    sink_page_num = extra_config.pop("sink_page_num", 0)
 
     if device_buffer_size < top_k:
         raise ValueError(
             f"device_buffer_size ({device_buffer_size}) must be no smaller than top_k ({top_k})"
+        )
+    if sink_page_num < 0:
+        raise ValueError(
+            f"sink_page_num ({sink_page_num}) must be non-negative"
         )
 
     algorithm = extra_config.pop("algorithm", None)
@@ -93,6 +109,7 @@ def _parse_sparse_config(server_args) -> SparseConfig:
         top_k=top_k,
         device_buffer_size=device_buffer_size,
         host_to_device_ratio=host_to_device_ratio,
+        sink_page_num=sink_page_num,
         algorithm=algorithm,
         backend=backend,
         page_size=page_size,
@@ -116,7 +133,7 @@ def create_sparse_coordinator(
     **kwargs,
 ) -> SparseCoordinator:
     config = _parse_sparse_config(server_args)
-    algorithm = _create_sparse_algorithm(config, device, **kwargs)
+    algorithm = create_sparse_algorithm(config, device, **kwargs)
     backend_adaptor = _create_backend_adaptor(
         config.backend, device, algorithm, req_to_token_pool
     )

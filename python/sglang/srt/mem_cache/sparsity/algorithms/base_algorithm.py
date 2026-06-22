@@ -180,7 +180,11 @@ class BaseSparseAlgorithmImpl(BaseSparseAlgorithm):
         self.end_layer = end_layer
         self.states = states
 
-        total_num_tokens = token_to_kv_pool.get_key_buffer(start_layer).shape[0]
+        total_num_tokens = getattr(
+            token_to_kv_pool,
+            "sparse_representation_num_tokens",
+            token_to_kv_pool.get_key_buffer(start_layer).shape[0],
+        )
         total_num_pages = (total_num_tokens + self.page_size - 1) // self.page_size
 
         # Initialize algorithm-specific representation pools
@@ -209,7 +213,7 @@ class BaseSparseAlgorithmImpl(BaseSparseAlgorithm):
             return
 
         # Compute page representations by subclass
-        self._compute_page_representations(
+        ready_mask = self._compute_page_representations(
             layer_id,
             req_pool_indices[valid_mask],
             seq_lens[valid_mask],
@@ -221,8 +225,14 @@ class BaseSparseAlgorithmImpl(BaseSparseAlgorithm):
         # Update tracking states
         if layer_id == self.end_layer - 1:
             success_indices = req_pool_indices[valid_mask]
+            if ready_mask is not None:
+                success_indices = success_indices[ready_mask]
+                num_pages = num_pages[valid_mask]
+                num_pages = num_pages[ready_mask]
+            else:
+                num_pages = num_pages[valid_mask]
             self.states.repr_constructed[success_indices] = True
-            self.states.last_constructed_page[success_indices] = num_pages[valid_mask]
+            self.states.last_constructed_page[success_indices] = num_pages
 
     def update_representations(
         self,
@@ -245,7 +255,7 @@ class BaseSparseAlgorithmImpl(BaseSparseAlgorithm):
             return
 
         # Compute page representations by subclass
-        self._compute_page_representations(
+        ready_mask = self._compute_page_representations(
             layer_id,
             req_pool_indices[valid_mask],
             seq_lens[valid_mask],
@@ -257,8 +267,13 @@ class BaseSparseAlgorithmImpl(BaseSparseAlgorithm):
         # Update tracking states
         if layer_id == self.end_layer - 1:
             success_indices = req_pool_indices[valid_mask]
-            self.states.last_constructed_page[success_indices] = end_page[valid_mask]
+            successful_end_pages = end_page[valid_mask]
+            if ready_mask is not None:
+                success_indices = success_indices[ready_mask]
+                successful_end_pages = successful_end_pages[ready_mask]
+            self.states.last_constructed_page[success_indices] = successful_end_pages
 
+    # TODO: 改成batch并行的维度
     def retrieve_topk(
         self,
         queries: torch.Tensor,
@@ -283,6 +298,11 @@ class BaseSparseAlgorithmImpl(BaseSparseAlgorithm):
                 "forward_batch with seq_lens is required for TopK retrieval"
             )
         seq_lens = seq_lens_source.seq_lens.to(device)
+        start_lens = getattr(
+            seq_lens_source,
+            "sparse_start_lens",
+            torch.zeros_like(seq_lens),
+        ).to(device)
 
         req_to_token = self.req_to_token_pool.req_to_token
         max_req_tokens = req_to_token.shape[1]
@@ -298,7 +318,9 @@ class BaseSparseAlgorithmImpl(BaseSparseAlgorithm):
                 per_request_lengths.append(0)
                 continue
 
-            num_pages = int((seq_lens[i].item() + self.page_size - 1) // self.page_size)
+            start_len = int(start_lens[i].item())
+            candidate_len = int(seq_lens[i].item()) - start_len
+            num_pages = (candidate_len + self.page_size - 1) // self.page_size
             if num_pages <= self.num_recent_pages:
                 per_request_indices.append(
                     torch.empty(0, device=device, dtype=torch.int32)
@@ -306,7 +328,8 @@ class BaseSparseAlgorithmImpl(BaseSparseAlgorithm):
                 per_request_lengths.append(0)
                 continue
 
-            page_idx = torch.arange(num_pages, device=device)
+            start_page = start_len // self.page_size
+            page_idx = start_page + torch.arange(num_pages, device=device)
             page_start_token = req_to_token[
                 req_pool_indices[i],
                 (page_idx * self.page_size).clamp(0, max_req_tokens - 1),
@@ -324,15 +347,25 @@ class BaseSparseAlgorithmImpl(BaseSparseAlgorithm):
             scores = scores.clone()
             scores[:, recent_start:] = float("-inf")
 
-            history_pages = max(recent_start, 1)
-            k = max(int(history_pages * self.sparsity_ratio), 1)
-            k = min(k, history_pages)
-            topk_idx = torch.topk(scores, k=k, dim=1, sorted=False)[1].squeeze(0)
-
-            recent_idx = torch.arange(
+            recent_idx = start_page + torch.arange(
                 recent_start, recent_start + self.num_recent_pages, device=device
             )
-            recent_idx = recent_idx[recent_idx < num_pages]
+            recent_idx = recent_idx[recent_idx < start_page + num_pages]
+            target_pages = max(
+                max(self.config.top_k // self.page_size, 1),
+                len(recent_idx),
+            )
+            history_k = min(
+                max(target_pages - len(recent_idx), 0),
+                recent_start,
+            )
+            if history_k > 0:
+                topk_idx = torch.topk(
+                    scores, k=history_k, dim=1, sorted=False
+                )[1].squeeze(0)
+                topk_idx = topk_idx + start_page
+            else:
+                topk_idx = torch.empty(0, dtype=torch.int64, device=device)
 
             combined = (
                 torch.cat([topk_idx, recent_idx], dim=0).sort()[0].to(torch.int32)

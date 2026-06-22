@@ -1,0 +1,10 @@
+.git/
+build/
+dist/
+target/
+node_modules/
+.venv/
+__pycache__/
+logs/
+cache/
+third_party/

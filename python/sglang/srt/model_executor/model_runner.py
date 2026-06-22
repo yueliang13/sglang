@@ -788,7 +788,7 @@ class ModelRunner(ModelRunnerKVCacheMixin):
                     )
                     else HiSparseCoordinator
                 )
-                self.hisparse_coordinator = coordinator_cls(
+                coordinator_kwargs = dict(
                     req_to_token_pool=self.req_to_token_pool,
                     token_to_kv_pool_allocator=self.token_to_kv_pool_allocator,
                     top_k=hisparse_top_k,
@@ -801,6 +801,11 @@ class ModelRunner(ModelRunnerKVCacheMixin):
                     ),
                     host_to_device_ratio=hisparse_cfg.host_to_device_ratio,
                 )
+                if coordinator_cls is MHAHiSparseCoordinator:
+                    coordinator_kwargs["sink_page_num"] = (
+                        hisparse_cfg.sink_page_num
+                    )
+                self.hisparse_coordinator = coordinator_cls(**coordinator_kwargs)
             self._pre_initialize_flashinfer_allreduce_workspace()
             self.init_device_graphs()
         elif self.device == "cpu":

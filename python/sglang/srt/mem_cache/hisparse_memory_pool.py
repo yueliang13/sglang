@@ -476,117 +476,77 @@ class HiSparseTokenToKVPoolAllocator(BaseTokenToKVPoolAllocator):
 
 
 class HeadWiseHiSparseTokenToKVPoolAllocator(HiSparseTokenToKVPoolAllocator):
-    """HiSparse allocator skeleton for head-wise logical-to-device mapping.
+    """Type marker for head-wise sparse selection with packed token slots."""
 
-    This keeps the logical allocator behavior from HiSparseTokenToKVPoolAllocator,
-    but changes the mapping table shape from [logical_idx] to
-    [kv_head_idx, logical_idx]. The actual head-wise physical slot allocation
-    policy is intentionally left unimplemented until the slot packing semantics
-    are fixed.
-    """
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self.prefill_decode_boundaries = torch.zeros(
+            self.full_to_hisparse_device_index_mapping.shape[0],
+            dtype=torch.bool,
+            device=self.device,
+        )
 
-    def __init__(
+    def mark_prefill_boundary(self, logical_loc: torch.Tensor) -> None:
+        self.prefill_decode_boundaries[logical_loc] = True
+
+    def alloc_decode(
         self,
-        size: int,
-        page_size: int,
-        dtype: torch.dtype,
-        device: torch.device,
-        kvcache: HiSparseMHATokenToKVPool,
-        need_sort: bool,
-        host_to_device_ratio: int = 2,
-    ):
-        self.kv_head_num = getattr(kvcache, "head_num", None)
-        if self.kv_head_num is None:
-            raise TypeError(
-                "HeadWiseHiSparseTokenToKVPoolAllocator requires a KV cache "
-                "with head_num, e.g. HiSparseMHATokenToKVPool."
-            )
-
-        super().__init__(
-            size=size,
-            page_size=page_size,
-            dtype=dtype,
-            device=device,
-            kvcache=kvcache,
-            need_sort=need_sort,
-            host_to_device_ratio=host_to_device_ratio,
-        )
-
-        self.full_to_hisparse_device_index_mapping = torch.cat(
-            [
-                torch.zeros(
-                    (self.kv_head_num, self._size_full + self.page_size),
-                    dtype=torch.int64,
-                    device=self.device,
-                ),
-                torch.full(
-                    (self.kv_head_num, 1),
-                    -1,
-                    dtype=torch.int64,
-                    device=self.device,
-                ),
-            ],
-            dim=1,
-        )
-        self.clear()
-        self._kvcache.register_mapping(
-            weakref.proxy(self.full_to_hisparse_device_index_mapping)
-        )
-
-    def alloc_extend(
-        self,
-        prefix_lens: torch.Tensor,
-        prefix_lens_cpu: torch.Tensor,
         seq_lens: torch.Tensor,
         seq_lens_cpu: torch.Tensor,
         last_loc: torch.Tensor,
-        extend_num_tokens: int,
     ):
-        raise NotImplementedError(
-            "Head-wise HiSparse alloc_extend requires a physical slot packing "
-            "policy for mapping[kv_head, logical_idx]."
+        physical_last_locs = self.get_last_loc_hisparse_device(last_loc)
+        token_offsets = (seq_lens_cpu - 1) % self.page_size
+        is_prefill_boundary = self.prefill_decode_boundaries[last_loc].to("cpu")
+        needs_new_page = (
+            (physical_last_locs.to("cpu") <= 0)
+            | (token_offsets == 0)
+            | is_prefill_boundary
         )
+        num_new_pages = int(needs_new_page.sum().item())
+        if (
+            num_new_pages
+            > self.logical_attn_allocator.available_size() // self.page_size
+            or num_new_pages
+            > self.hisparse_attn_allocator.available_size() // self.page_size
+        ):
+            return None
 
-    def alloc_device_buffer(self, allocated_indices, need_size: int):
-        raise NotImplementedError(
-            "Head-wise HiSparse alloc_device_buffer requires a decision on "
-            "whether device buffers are per-head slots or packed virtual slots."
+        logical_indices = self.logical_attn_allocator.alloc_decode(
+            seq_lens,
+            seq_lens_cpu,
+            last_loc,
         )
+        assert logical_indices is not None, "Logical allocation failed in alloc_decode"
 
-    def get_last_loc_hisparse_device(self, last_locs: torch.Tensor):
-        raise NotImplementedError(
-            "Head-wise HiSparse latest-token mapping must define whether one "
-            "latest physical loc is shared across heads or returned per head."
-        )
+        physical_indices = torch.empty_like(logical_indices)
+        for batch_idx in range(len(seq_lens_cpu)):
+            physical_last_loc = int(physical_last_locs[batch_idx].item())
+            token_offset = int(token_offsets[batch_idx].item())
+            if (
+                physical_last_loc > 0
+                and token_offset != 0
+                and not bool(is_prefill_boundary[batch_idx].item())
+            ):
+                physical_indices[batch_idx] = physical_last_loc + 1
+                continue
 
-    def free_hisparse(self, free_indices: torch.Tensor):
-        # Head-wise mapping entries are not ownership records for physical slots.
-        # Physical virtual slots are owned by the request device buffer and must
-        # be released from that buffer as a whole.
-        self.full_to_hisparse_device_index_mapping[:, free_indices] = 0
+            page_indices = self.hisparse_attn_allocator.alloc(self.page_size)
+            assert page_indices is not None, "Physical page allocation failed in alloc_decode"
+            physical_indices[batch_idx] = page_indices[token_offset]
+
+        self.full_to_hisparse_device_index_mapping[logical_indices] = physical_indices
+        self.prefill_decode_boundaries[last_loc] = False
+        return logical_indices
 
     def free(self, free_index: torch.Tensor):
-        if free_index.numel() == 0:
-            return
-        if self.is_not_in_free_group:
-            self.logical_attn_allocator.free(free_index)
-            self.free_hisparse(free_index)
-        else:
-            self.free_group.append(free_index)
-        assert (
-            self.logical_attn_allocator.available_size()
-            <= self.logical_attn_allocator.size
-        )
+        self.prefill_decode_boundaries[free_index] = False
+        super().free(free_index)
 
     def clear(self):
-        self.logical_attn_allocator.clear()
-        self.hisparse_attn_allocator.clear()
-        if self.full_to_hisparse_device_index_mapping.ndim == 1:
-            self.full_to_hisparse_device_index_mapping[:-1].fill_(0)
-        else:
-            self.full_to_hisparse_device_index_mapping[:, :-1].fill_(0)
-        self.is_not_in_free_group = True
-        self.free_group = []
+        super().clear()
+        if hasattr(self, "prefill_decode_boundaries"):
+            self.prefill_decode_boundaries.fill_(False)
 
 
 class DeepSeekV4SingleKVPoolHost:

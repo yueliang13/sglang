@@ -56,6 +56,7 @@ class HiSparseCoordinator:
         device: str,
         tp_group,
         host_to_device_ratio: int = 2,
+        sink_page_num: int = 0,
     ):
         self.req_to_token_pool = req_to_token_pool
         self.token_to_kv_pool_allocator = token_to_kv_pool_allocator
@@ -606,6 +607,16 @@ class HiSparseCoordinator:
         host_locs = host_locs.to(device=self.device)
         self.req_to_host_pool[backup_req_indices, actual_compressed_pos] = host_locs
 
+        if isinstance(self.mem_pool_device, HiSparseMHATokenToKVPool):
+            logger.error(
+                "MHA HiSparse decode backup start: req_pool_indices=%s "
+                "token_positions=%s device_locs=%s host_locs=%s",
+                backup_req_indices.tolist(),
+                actual_compressed_pos.tolist(),
+                device_locs.tolist(),
+                host_locs.tolist(),
+            )
+
         self.wait_for_pending_backup()
         schedule_stream = device_module.current_stream()
         with device_module.stream(self.decode_backup_stream):
@@ -628,6 +639,11 @@ class HiSparseCoordinator:
             if device_locs.is_cuda:
                 device_locs.record_stream(self.decode_backup_stream)
         self._has_pending_backup = True
+        if isinstance(self.mem_pool_device, HiSparseMHATokenToKVPool):
+            logger.error(
+                "MHA HiSparse decode backup submitted: tokens=%d",
+                len(device_locs),
+            )
 
     def wait_for_pending_backup(self) -> None:
         if not self._has_pending_backup:
@@ -865,8 +881,9 @@ class MHAHiSparseCoordinator(HiSparseCoordinator):
         device: str,
         tp_group,
         host_to_device_ratio: int = 2,
+        sink_page_num: int = 0,
     ):
-        top_k = 1024
+        # top_k = 1024
         super().__init__(
             req_to_token_pool=req_to_token_pool,
             token_to_kv_pool_allocator=token_to_kv_pool_allocator,
@@ -875,6 +892,7 @@ class MHAHiSparseCoordinator(HiSparseCoordinator):
             device=device,
             tp_group=tp_group,
             host_to_device_ratio=host_to_device_ratio,
+            sink_page_num=sink_page_num,
         )
         logger.error("MHA HiSparse coordinator initialized with top_k=%d", self.top_k)
         if not isinstance(self.mem_pool_device, HiSparseMHATokenToKVPool):
@@ -887,6 +905,163 @@ class MHAHiSparseCoordinator(HiSparseCoordinator):
                 "MHAHiSparseCoordinator currently assumes token-wise KV "
                 "without NSA-style compression."
             )
+        max_num_req_slots = self.req_to_token_pool.req_to_token.shape[0]
+        self.sink_page_num = sink_page_num
+        self.max_sink_tokens = sink_page_num * self.mem_pool_device.page_size
+        self.req_prefill_len = torch.zeros(
+            max_num_req_slots, dtype=torch.int64, device="cpu"
+        )
+        self.req_sink_len = torch.zeros(
+            max_num_req_slots, dtype=torch.int64, device="cpu"
+        )
+        self.req_to_sink_slots = torch.zeros(
+            (max_num_req_slots, self.max_sink_tokens),
+            dtype=torch.int64,
+            device=self.device,
+        )
+
+    def alloc_device_buffer(self, req: Req) -> None:
+        """Separate persistent Sink slots from coordinator-owned Top-K slots."""
+        req_idx = req.req_pool_idx
+        allocated_len = req.kv_allocated_len
+        page_size = self.mem_pool_device.page_size
+        sink_len = min(allocated_len, self.max_sink_tokens)
+
+        logical_indices = self.req_to_token_pool.req_to_token[
+            req_idx, :allocated_len
+        ]
+        if allocated_len > 0 and hasattr(
+            self.token_to_kv_pool_allocator, "mark_prefill_boundary"
+        ):
+            self.token_to_kv_pool_allocator.mark_prefill_boundary(
+                logical_indices[-1]
+            )
+        sink_logical_indices = logical_indices[:sink_len]
+        if sink_len > 0:
+            sink_slots = (
+                self.mem_pool_device.translate_loc_from_full_to_hisparse_device(
+                    sink_logical_indices
+                )
+            )
+            if torch.any(sink_slots <= 0):
+                raise RuntimeError(
+                    "MHA HiSparse Sink KV contains an invalid physical slot."
+                )
+            self.req_to_sink_slots[req_idx, :sink_len] = sink_slots
+
+        history_logical_indices = logical_indices[sink_len:]
+        history_len = allocated_len - sink_len
+        alloc_size = min(
+            ((history_len + page_size - 1) // page_size) * page_size,
+            self.device_buffer_size,
+        )
+        if alloc_size > 0:
+            buffer_indices = self.token_to_kv_pool_allocator.alloc_device_buffer(
+                history_logical_indices, alloc_size
+            )
+            if buffer_indices is None:
+                raise RuntimeError("MHA HiSparse Top-K buffer allocation failed")
+            buffer_indices = buffer_indices.to(torch.int32)
+            self.req_to_device_buffer[req_idx, :alloc_size] = buffer_indices
+            self.req_device_buffer_token_locs[:, req_idx, :alloc_size] = (
+                buffer_indices
+            )
+            self.req_device_buffer_tokens[:, req_idx, :alloc_size] = (
+                self._device_buffer_arange_i32[:alloc_size]
+            )
+
+        self.req_device_buffer_size[req_idx] = alloc_size
+        self.req_sink_len[req_idx] = sink_len
+        logger.error(
+            "MHA HiSparse buffers allocated: req=%s sink_slots=%d topk_slots=%d",
+            req.rid,
+            sink_len,
+            alloc_size,
+        )
+
+    def admit_request_direct(self, req: Req) -> None:
+        if self.max_sink_tokens > 0:
+            raise NotImplementedError(
+                "MHA HiSparse Sink requires local Prefill staging and is not "
+                "supported by direct-to-host admission."
+            )
+        super().admit_request_direct(req)
+
+    def collect_ready_reqs(self) -> List[Req]:
+        ready_reqs = super().collect_ready_reqs()
+        for req in ready_reqs:
+            self.req_prefill_len[req.req_pool_idx] = req.kv_allocated_len
+        return ready_reqs
+
+    def _eager_backup_previous_token(
+        self,
+        seq_lens: torch.Tensor,
+        req_pool_indices: torch.Tensor,
+        seq_lens_cpu: torch.Tensor,
+        req_pool_indices_cpu: torch.Tensor,
+    ) -> None:
+        """Keep decode-generated KV resident on GPU until request release."""
+        return
+
+    def map_last_loc_to_buffer(
+        self,
+        seq_lens: torch.Tensor,
+        out_cache_loc: torch.Tensor,
+        req_pool_indices: torch.Tensor,
+        seq_lens_cpu: torch.Tensor,
+    ) -> None:
+        """Expose allocator-owned decode physical slots without remapping them."""
+        del seq_lens, seq_lens_cpu
+        physical_locs = (
+            self.mem_pool_device.translate_loc_from_full_to_hisparse_device(
+                out_cache_loc
+            )
+        )
+        if torch.any(physical_locs <= 0):
+            raise RuntimeError(
+                "MHA HiSparse decode slots must have allocator-owned physical mappings."
+            )
+
+        self.req_device_buffer_token_locs[
+            :, req_pool_indices, self.device_buffer_size
+        ] = physical_locs.to(torch.int32)
+
+    def request_finished(self, req: Req):
+        """Release coordinator-owned resources and preserve decode mappings."""
+        if self.decode_producer_stream is not None:
+            device_module.current_stream().wait_stream(self.decode_producer_stream)
+        self.wait_for_pending_backup()
+
+        req_idx = req.req_pool_idx
+        current_cap = int(self.req_device_buffer_size[req_idx])
+        if current_cap > 0:
+            fixed_buffer_locs = self.req_to_device_buffer[req_idx, :current_cap]
+            fixed_buffer_locs = torch.unique(
+                fixed_buffer_locs[fixed_buffer_locs > 0]
+            )
+            if fixed_buffer_locs.numel() > 0:
+                self.token_to_kv_pool_allocator.free_hisparse_indices(
+                    fixed_buffer_locs
+                )
+
+        host_indices = self.req_to_host_pool[req_idx]
+        host_indices = host_indices[host_indices >= 0]
+        if host_indices.numel() > 0:
+            self.mem_pool_host.free(host_indices)
+
+        # Decode logical-to-physical mappings remain intact here. The subsequent
+        # release_kv_cache() call frees them through allocator.free().
+        self.req_device_buffer_tokens[:, req_idx, :] = -1
+        self.req_device_buffer_token_locs[:, req_idx, :] = -1
+        self.req_to_device_buffer[req_idx, :] = 0
+        self.req_device_buffer_size[req_idx] = 0
+        self.req_to_host_pool[req_idx, :] = -1
+        if self.max_sink_tokens > 0:
+            self.req_to_sink_slots[req_idx, :] = 0
+        self.lru_slots[:, req_idx, :].copy_(self._lru_init)
+        self._skip_first_backup[req_idx] = False
+        self.req_prefill_len[req_idx] = 0
+        self.req_sink_len[req_idx] = 0
 
     def swap_in_selected_pages(
         self,

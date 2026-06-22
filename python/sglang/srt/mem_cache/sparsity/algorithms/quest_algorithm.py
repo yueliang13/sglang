@@ -69,7 +69,7 @@ class QuestAlgorithm(BaseSparseAlgorithmImpl):
         n = reqs.shape[0]
         max_pages = int((end_page - start_page).max().item())
         if max_pages <= 0:
-            return
+            return torch.ones(n, dtype=torch.bool, device=device)
 
         pg_off = torch.arange(max_pages, device=device).unsqueeze(0)
         pg_id = start_page.unsqueeze(1) + pg_off
@@ -83,10 +83,23 @@ class QuestAlgorithm(BaseSparseAlgorithmImpl):
             < (tok_start + self.page_size).clamp(max=seq_lens.unsqueeze(1)).unsqueeze(2)
         ) & pg_mask.unsqueeze(2)
 
-        phys_tok = req_to_token[
+        logical_tok = req_to_token[
             reqs.view(n, 1, 1).expand(n, max_pages, self.page_size),
             tok_pos.clamp(0, req_to_token.shape[1] - 1),
-        ].clamp(0, k_buffer.shape[0] - 1)
+        ]
+        if hasattr(
+            self.token_to_kv_pool, "translate_loc_from_full_to_hisparse_device"
+        ):
+            phys_tok = (
+                self.token_to_kv_pool.translate_loc_from_full_to_hisparse_device(
+                    logical_tok
+                )
+            )
+        else:
+            phys_tok = logical_tok
+        page_ready = torch.all(~tok_mask | (phys_tok > 0), dim=2)
+        tok_mask = tok_mask & (phys_tok > 0)
+        phys_tok = phys_tok.clamp(0, k_buffer.shape[0] - 1)
 
         keys = k_buffer[phys_tok].to(torch.float32)
         mask = tok_mask.unsqueeze(-1).unsqueeze(-1)
@@ -98,7 +111,7 @@ class QuestAlgorithm(BaseSparseAlgorithmImpl):
             dim=2
         )
 
-        phys_pg = (
+        logical_pg = (
             req_to_token[
                 reqs.unsqueeze(1).expand(n, max_pages),
                 tok_start.clamp(0, req_to_token.shape[1] - 1),
@@ -106,16 +119,17 @@ class QuestAlgorithm(BaseSparseAlgorithmImpl):
             // self.page_size
         )
 
-        idx = pg_mask.nonzero(as_tuple=False)
+        idx = (pg_mask & page_ready).nonzero(as_tuple=False)
         if idx.numel() == 0:
-            return
+            return page_ready.all(dim=1)
 
-        target_pages = phys_pg[idx[:, 0], idx[:, 1]].clamp(
+        target_pages = logical_pg[idx[:, 0], idx[:, 1]].clamp(
             0, self.page_k_min[layer_id].shape[0] - 1
         )
         self.page_k_min[layer_id][target_pages] = page_min[idx[:, 0], idx[:, 1]]
         self.page_k_max[layer_id][target_pages] = page_max[idx[:, 0], idx[:, 1]]
         self.page_valid[layer_id][target_pages] = True
+        return page_ready.all(dim=1)
 
     def _retrieve_page_scores(
         self,
