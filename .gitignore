@@ -284,3 +284,5 @@ humanize_docs/
 Quest/
 quest_kernel_install/
 fused_quest/
+demo/sparse_decode_dump/
+.humanize/
