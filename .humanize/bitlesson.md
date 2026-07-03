@@ -20,4 +20,22 @@ Source Rounds: <round numbers where problem appeared and was solved>
 
 ## Entries
 
-<!-- Add lessons below using the strict template. -->
+## Lesson: quest-headwise-cand-len-exceeds-page-num
+Lesson ID: BL-20260703-cand-len-vs-page-num
+Scope: Quest/quest/ops/csrc/quest_headwise_select.cu; python/sglang/srt/mem_cache/sparsity/algorithms/quest_headwise_algorithm.py
+Problem Description: A fused decode kernel that loops candidate pages as `p < candidate_page_lens[b]` reads shared/global memory out of bounds. In the live runtime, `cached_candidate_page_lens` is set to the FULL candidate length (`end - start`) and only on the branch where `candidate_len > topk_pages`, while the Quest metadata cache stores only `topk_pages` page slots. So `candidate_page_lens > metadata_data.size(1)` is the common runtime case, not an edge case. Unit tests that build inputs with `cand_len <= page_num` never catch it.
+Root Cause: The producer (`_cache_candidate_pages`) stores the untruncated candidate length in `cached_candidate_page_lens`, but the metadata producer (`_cache_quest_metadata`) truncates to `min(candidate_len, topk_pages)` pages. The consumer must clamp to the metadata page count.
+Solution: In the kernel derive `eff_cand = min(candidate_page_lens[b], page_num)` and use it for all scoring and top-k selection loops (real pages are `p < eff_cand`; `target = min(topk_pages, eff_cand)`). Keep the original `candidate_page_lens` only for the reference page-offset mask in the expansion. This exactly mirrors the reference score kernel, whose grid is `page_num` and which marks `page_idx < candidate_page_lens` real. Verified with `compute-sanitizer memcheck` (0 errors) on `cand_len > page_num`.
+Constraints: Assumes the metadata cache always holds the first `topk_pages` candidate pages (pages `[start, start+topk_pages)`), which is how `_cache_quest_metadata` fills it.
+Validation Evidence: test_equivalence_cand_len_exceeds_page_num (bf16/fp16 x page_size/topk); compute-sanitizer memcheck ERROR SUMMARY: 0 errors.
+Source Rounds: 0
+
+## Lesson: block-topk-integer-sort-key
+Lesson ID: BL-20260703-block-topk-int-key
+Scope: Quest/quest/ops/csrc/quest_headwise_select.cu
+Problem Description: A block-level top-k by float-threshold bisection can (a) produce a NaN midpoint or a too-wide tie band when scores contain +/-inf (fp16 score overflow reaches +inf), causing an underfilled selection buffer or dropping a strictly-higher finite page, and (b) never converge exactly on tied boundary values.
+Root Cause: Float bisection midpoints are inexact and `(finite+inf)/2 == inf` never narrows the interval; "score == threshold" cannot be tested exactly against an interpolated float.
+Solution: Map each score to a monotonic uint32 sort key (`b = float_as_uint(f); key = (b & 0x80000000) ? ~b : (b | 0x80000000)`), which orders all finite values and +/-inf without NaN. Bisect on the integer key to find the largest `tau` with `count(key >= tau) >= target`, then select all `key > tau` (guaranteed < target) and fill the rest from `key == tau` (exact tie handling). Guard every write with `pos < target` so the selection buffer never overflows.
+Constraints: Page scores must contain no NaN (they don't: q,k are finite bf16/fp16). Selection buffer sized `topk_pages`.
+Validation Evidence: test_equivalence_genuine_topk (P up to 1024, topk up to 256, bf16/fp16); tie-tolerant set-equality vs live torch.topk reference.
+Source Rounds: 0

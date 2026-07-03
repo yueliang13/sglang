@@ -342,6 +342,7 @@ class SparseFlashInferAttnBackend(AttentionBackend):
             )
         )
         self.quest_score_buffer: Optional[torch.Tensor] = None
+        self.quest_token_buffer: Optional[torch.Tensor] = None
         if (
             self.sparse_algorithm_runtime.enabled
             and self.sparse_algorithm_runtime.config.algorithm == "quest_headwise"
@@ -358,6 +359,15 @@ class SparseFlashInferAttnBackend(AttentionBackend):
             self.quest_score_buffer = torch.empty(
                 (max_bs, max_q_heads, max_candidate_pages),
                 dtype=model_runner.dtype,
+                device=model_runner.device,
+            )
+            # Preallocated, CUDA-graph-safe output for the fused top-k op. Width is
+            # token_k = topk_pages * page_size; sliced per decode step.
+            topk_pages = max_candidate_pages
+            token_k = topk_pages * self.sparse_algorithm_runtime.config.page_size
+            self.quest_token_buffer = torch.empty(
+                (max_bs, max_q_heads, token_k),
+                dtype=torch.int32,
                 device=model_runner.device,
             )
 
@@ -1184,65 +1194,37 @@ class SparseFlashInferAttnBackend(AttentionBackend):
         # ):
         #     return None
 
-        profile_events = [torch.cuda.Event(enable_timing=True) for _ in range(5)]
-        profile_events[0].record()
-
         req_pool_indices = forward_batch.req_pool_indices
         q_view = q.view(-1, layer.tp_q_head_num, layer.head_dim)
         candidate_page_lens = algorithm.cached_candidate_page_lens[req_pool_indices]
         candidate_start_pages = algorithm.cached_candidate_start_pages[
             req_pool_indices
         ]
-        profile_events[1].record()
-
         batch_metadata = algorithm.cached_quest_metadata_data[layer.layer_id][
             req_pool_indices
         ]
-        max_candidate_pages = batch_metadata.shape[1]
-        scores = self.quest_score_buffer[
-            : q_view.shape[0], : q_view.shape[1], :max_candidate_pages
+
+        page_size = runtime.config.page_size
+        topk_pages = algorithm.topk_pages
+        token_k = topk_pages * page_size
+        batch_size, q_head_num = q_view.shape[0], q_view.shape[1]
+        top_k_result = self.quest_token_buffer[
+            :batch_size, :q_head_num, :token_k
         ]
-        quest_kernels.estimate_attn_score_fixed(
+
+        # Single fused kernel: head-wise score + top-k page selection + masked
+        # page->token expansion. Replaces estimate_attn_score_fixed + torch.topk +
+        # headwise_pages_to_tokens on the supported path (no legacy fallback).
+        quest_kernels.quest_headwise_select_tokens(
             q_view,
-            scores,
             batch_metadata,
             candidate_page_lens.to(torch.int32).contiguous(),
-        )
-        scores = scores.to(torch.float32)
-
-        profile_events[2].record()
-
-        selected_pages = torch.topk(
-            scores, k=algorithm.topk_pages, dim=-1, sorted=False
-        ).indices
-        selected_pages = selected_pages + candidate_start_pages[:, None, None].to(
-            selected_pages.dtype
-        )
-        profile_events[3].record()
-
-        top_k_result = headwise_pages_to_tokens(
-            selected_pages=selected_pages,
-            valid_page_lens=candidate_page_lens,
-            seq_lens=seq_lens,
-            target_lens=sparse_lens,
-            start_lens=start_lens,
-            page_size=runtime.config.page_size,
-        )
-        if top_k_result is None:
-            return None
-        profile_events[4].record()
-        profile_events[4].synchronize()
-
-        logger.error(
-            "MHA HiSparse fused quest_headwise topk profile: layer=%d "
-            "candidate_ms=%.3f score_ms=%.3f torch_topk_ms=%.3f "
-            "pages_to_tokens_ms=%.3f total_ms=%.3f",
-            layer.layer_id,
-            profile_events[0].elapsed_time(profile_events[1]),
-            profile_events[1].elapsed_time(profile_events[2]),
-            profile_events[2].elapsed_time(profile_events[3]),
-            profile_events[3].elapsed_time(profile_events[4]),
-            profile_events[0].elapsed_time(profile_events[4]),
+            candidate_start_pages.to(torch.int32).contiguous(),
+            seq_lens.to(torch.int32).contiguous(),
+            sparse_lens.to(torch.int32).contiguous(),
+            top_k_result,
+            page_size,
+            topk_pages,
         )
         return top_k_result
 
