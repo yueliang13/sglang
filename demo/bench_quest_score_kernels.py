@@ -229,6 +229,90 @@ class QuestMaxPossibleRunner:
         return self.out
 
 
+def make_fused_metadata(page_k_min, page_k_max, candidate_pages):
+    # The fused op consumes per-request metadata [B, P, 2, 1, KVH, D] with
+    # idx 0 = k_max, idx 1 = k_min (same packing as estimate_attn_score_fixed).
+    idx = candidate_pages.long()  # [B, P]
+    gathered_max = page_k_max[idx]  # [B, P, KVH, D]
+    gathered_min = page_k_min[idx]
+    batch_size, candidate_pages_num = candidate_pages.shape
+    _, kv_heads, head_dim = page_k_min.shape
+    metadata_data = torch.empty(
+        batch_size,
+        candidate_pages_num,
+        2,
+        1,
+        kv_heads,
+        head_dim,
+        dtype=page_k_min.dtype,
+        device=page_k_min.device,
+    )
+    metadata_data[:, :, 0, 0] = gathered_max
+    metadata_data[:, :, 1, 0] = gathered_min
+    return metadata_data.contiguous()
+
+
+class FusedSelectRunner:
+    """Times the fused score + top-k + page->token op end to end."""
+
+    def __init__(
+        self,
+        quest_kernels,
+        q,
+        metadata_data,
+        candidate_page_lens,
+        page_size,
+        topk_pages,
+    ):
+        self.quest_kernels = quest_kernels
+        self.q = q
+        self.metadata_data = metadata_data
+        self.page_size = int(page_size)
+        self.topk_pages = int(topk_pages)
+
+        batch_size, q_heads, _ = q.shape
+        candidate_pages_num = metadata_data.shape[1]
+        device = q.device
+        self.candidate_page_lens = candidate_page_lens.to(torch.int32).contiguous()
+        # No sink offset in this microbenchmark.
+        self.candidate_start_pages = torch.zeros(
+            batch_size, dtype=torch.int32, device=device
+        )
+        # Keep every selected token in range so nothing is masked by seq_lens.
+        self.seq_lens = torch.full(
+            (batch_size,),
+            candidate_pages_num * self.page_size,
+            dtype=torch.int32,
+            device=device,
+        )
+        # Full top-k token budget.
+        self.sparse_lens = torch.full(
+            (batch_size,),
+            self.topk_pages * self.page_size,
+            dtype=torch.int32,
+            device=device,
+        )
+        self.out = torch.empty(
+            (batch_size, q_heads, self.topk_pages * self.page_size),
+            dtype=torch.int32,
+            device=device,
+        )
+
+    def __call__(self):
+        self.quest_kernels.quest_headwise_select_tokens(
+            self.q,
+            self.metadata_data,
+            self.candidate_page_lens,
+            self.candidate_start_pages,
+            self.seq_lens,
+            self.sparse_lens,
+            self.out,
+            self.page_size,
+            self.topk_pages,
+        )
+        return self.out
+
+
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--batch-size", type=int, default=1)
@@ -237,6 +321,8 @@ def main():
     parser.add_argument("--head-dim", type=int, default=128)
     parser.add_argument("--total-pages", type=int, default=4096)
     parser.add_argument("--candidate-pages", type=int, default=120)
+    parser.add_argument("--page-size", type=int, default=16)
+    parser.add_argument("--topk-pages", type=int, default=64)
     parser.add_argument("--dtype", choices=["float16", "bfloat16"], default="bfloat16")
     parser.add_argument("--warmup", type=int, default=20)
     parser.add_argument("--iters", type=int, default=100)
@@ -277,16 +363,42 @@ def main():
         args.iters,
     )
 
+    # Fused score + top-k + page->token op (does strictly more work than the
+    # score-only kernels above: it also selects top-k pages and expands them into
+    # request-local token positions in a single launch).
+    fused_ms = None
+    fused_err = None
+    try:
+        fused_metadata = make_fused_metadata(page_k_min, page_k_max, candidate_pages)
+        fused_runner = FusedSelectRunner(
+            quest_kernels,
+            q,
+            fused_metadata,
+            candidate_page_lens,
+            args.page_size,
+            args.topk_pages,
+        )
+        fused_runner()  # warmup / build sanity
+        fused_ms = benchmark_cuda(fused_runner, args.warmup, args.iters)
+    except Exception as exc:  # e.g. op not built, or out-of-target config
+        fused_err = exc
+
     print(
         "Quest score kernel benchmark "
         f"B={args.batch_size} H={args.q_heads} D={args.head_dim} "
         f"total_pages={args.total_pages} candidate_pages={args.candidate_pages} "
+        f"page_size={args.page_size} topk_pages={args.topk_pages} "
         f"dtype={q.dtype} warmup={args.warmup} iters={args.iters}"
     )
     print(f"max_abs_diff={float(max_diff.item()):.6f}")
     print(f"tilelang_quest_headwise_score_ms={tilelang_ms:.6f}")
     print(f"quest_max_possible_ms={quest_ms:.6f}")
     print(f"speedup_tilelang_over_quest={quest_ms / tilelang_ms:.6f}x")
+    if fused_ms is not None:
+        print(f"fused_select_tokens_ms={fused_ms:.6f}")
+        print(f"speedup_fused_over_tilelang_score={tilelang_ms / fused_ms:.6f}x")
+    else:
+        print(f"fused_select_tokens_ms=unavailable ({fused_err})")
 
 
 if __name__ == "__main__":
