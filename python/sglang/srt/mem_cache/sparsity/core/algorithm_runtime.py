@@ -3,6 +3,11 @@ from typing import TYPE_CHECKING
 
 import torch
 
+try:
+    from sglang.jit_kernel.headwise_pages_to_tokens import headwise_pages_to_tokens
+except Exception:
+    headwise_pages_to_tokens = None
+
 from sglang.srt.mem_cache.sparsity.core.sparse_coordinator import RequestTrackers
 from sglang.srt.mem_cache.sparsity.factory import (
     create_sparse_algorithm,
@@ -70,6 +75,11 @@ class SparseAlgorithmRuntime:
     def enabled(self) -> bool:
         return self.algorithm is not None
 
+    def request_finished(self, req_pool_idx: int):
+        if not self.enabled:
+            return
+        self.algorithm.request_finished(req_pool_idx)
+
     def update_representations(
         self,
         layer: "RadixAttention",
@@ -107,33 +117,56 @@ class SparseAlgorithmRuntime:
         queries: torch.Tensor,
         layer: "RadixAttention",
         forward_batch: "ForwardBatch",
+        seq_lens: torch.Tensor,
+        start_lens: torch.Tensor,
         target_lens: torch.Tensor,
         sparse_mask: torch.Tensor,
     ) -> torch.Tensor:
-        sparse_mask = sparse_mask & (
-            self.states.prompt_lens[forward_batch.req_pool_indices]
-            >= self.config.min_sparse_prompt_len
-        )
+        profile_events = [torch.cuda.Event(enable_timing=True) for _ in range(5)]
+        profile_events[0].record()
+        # sparse_mask = sparse_mask & (
+        #     self.states.prompt_lens[forward_batch.req_pool_indices]
+        #     >= self.config.min_sparse_prompt_len
+        # )
         selected_pages, valid_page_lens = self.algorithm.retrieve_topk(
             queries=queries,
             layer_id=layer.layer_id,
             req_pool_indices=forward_batch.req_pool_indices,
-            sparse_mask=sparse_mask,
-            forward_batch=forward_batch,
-        )
-        start_lens = getattr(
-            forward_batch,
-            "sparse_start_lens",
-            torch.zeros_like(forward_batch.seq_lens),
-        )
-        return self._pages_to_fixed_token_positions(
-            selected_pages=selected_pages,
-            valid_page_lens=valid_page_lens,
-            seq_lens=forward_batch.seq_lens,
-            target_lens=target_lens,
-            sparse_mask=sparse_mask,
+            seq_lens=seq_lens,
             start_lens=start_lens,
         )
+        profile_events[1].record()
+        effective_sparse_mask = sparse_mask
+        if selected_pages.dim() == 3:
+            effective_sparse_mask = (
+                valid_page_lens > 0
+                if valid_page_lens.dim() == 1
+                else torch.any(valid_page_lens > 0, dim=1)
+            )
+        output = self._pages_to_fixed_token_positions(
+            selected_pages=selected_pages,
+            valid_page_lens=valid_page_lens,
+            seq_lens=seq_lens,
+            target_lens=target_lens,
+            sparse_mask=effective_sparse_mask,
+            start_lens=start_lens,
+        )
+        profile_events[2].record()
+        profile_events[-1].synchronize()
+        logger.error(
+            "SparseAlgorithmRuntime select_token_positions profile: layer=%d "
+            "batch=%d selected_shape=%s target_max=%d "
+            "retrieve_topk_ms=%.3f pages_to_tokens_ms=%.3f "
+            "total_ms=%.3f",
+            layer.layer_id,
+            int(forward_batch.req_pool_indices.shape[0]),
+            tuple(selected_pages.shape),
+            int(target_lens.max().item()),
+            profile_events[0].elapsed_time(profile_events[1]),
+            profile_events[1].elapsed_time(profile_events[2]),
+            profile_events[0].elapsed_time(profile_events[2]),
+        )
+        return output
 
     def _pages_to_fixed_token_positions(
         self,
@@ -215,6 +248,21 @@ class SparseAlgorithmRuntime:
         sparse_mask: torch.Tensor,
         start_lens: torch.Tensor,
     ) -> torch.Tensor:
+        if headwise_pages_to_tokens is not None:
+            output = headwise_pages_to_tokens(
+                selected_pages=selected_pages,
+                valid_page_lens=valid_page_lens,
+                seq_lens=seq_lens,
+                target_lens=target_lens,
+                sparse_mask=sparse_mask,
+                start_lens=start_lens,
+                page_size=self.config.page_size,
+            )
+            if output is not None:
+                return output
+
+        profile_events = [torch.cuda.Event(enable_timing=True) for _ in range(5)]
+        profile_events[0].record()
         batch_size, q_head_num, _ = selected_pages.shape
         max_tokens = int(target_lens.max().item())
         output = torch.full(
@@ -223,9 +271,11 @@ class SparseAlgorithmRuntime:
             dtype=torch.int32,
             device=seq_lens.device,
         )
+        profile_events[1].record()
         page_offsets = torch.arange(
             self.config.page_size, device=seq_lens.device, dtype=torch.int64
         )
+        profile_events[2].record()
 
         for batch_idx in range(batch_size):
             target_len = int(target_lens[batch_idx].item())
@@ -252,24 +302,24 @@ class SparseAlgorithmRuntime:
                     (tokens >= start_lens[batch_idx])
                     & (tokens < seq_lens[batch_idx])
                 ]
-                tokens = torch.unique(tokens, sorted=True)
-
-                if tokens.numel() < target_len:
-                    history_tokens = torch.arange(
-                        int(start_lens[batch_idx].item()),
-                        int(seq_lens[batch_idx].item()),
-                        device=seq_lens.device,
-                        dtype=torch.int64,
-                    )
-                    unselected_mask = ~torch.isin(history_tokens, tokens)
-                    missing_count = target_len - tokens.numel()
-                    fallback_tokens = history_tokens[unselected_mask][
-                        :missing_count
-                    ]
-                    tokens = torch.cat([tokens, fallback_tokens]).sort().values
 
                 output[batch_idx, head_idx, :target_len] = tokens[
                     :target_len
                 ].to(torch.int32)
 
+        profile_events[3].record()
+        profile_events[3].synchronize()
+        logger.error(
+            "SparseAlgorithmRuntime headwise pages_to_tokens profile: "
+            "batch=%d q_heads=%d selected_pages=%d max_tokens=%d "
+            "alloc_ms=%.3f offsets_ms=%.3f loop_ms=%.3f total_ms=%.3f",
+            int(batch_size),
+            int(q_head_num),
+            int(selected_pages.shape[-1]),
+            int(max_tokens),
+            profile_events[0].elapsed_time(profile_events[1]),
+            profile_events[1].elapsed_time(profile_events[2]),
+            profile_events[2].elapsed_time(profile_events[3]),
+            profile_events[0].elapsed_time(profile_events[3]),
+        )
         return output

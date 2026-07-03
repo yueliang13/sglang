@@ -900,6 +900,9 @@ class FlashInferAttnBackend(AttentionBackend):
         forward_batch: ForwardBatch,
         save_kv_cache=True,
     ):
+        profile_events = [torch.cuda.Event(enable_timing=True) for _ in range(3)]
+        profile_events[0].record()
+
         decode_wrapper = self.forward_metadata.decode_wrappers[
             self._get_wrapper_idx(layer)
         ]
@@ -915,6 +918,7 @@ class FlashInferAttnBackend(AttentionBackend):
                 forward_batch.token_to_kv_pool.set_kv_buffer(
                     layer, cache_loc, k, v, layer.k_scale, layer.v_scale
                 )
+        profile_events[1].record()
 
         # Call the wrapped function
         o = decode_wrapper.forward(
@@ -925,6 +929,20 @@ class FlashInferAttnBackend(AttentionBackend):
             # Must use _float to avoid device-to-host copy that breaks cuda graph capture.
             k_scale=layer.k_scale_float,
             v_scale=layer.v_scale_float,
+        )
+        profile_events[2].record()
+        profile_events[2].synchronize()
+
+        set_kv_ms = profile_events[0].elapsed_time(profile_events[1])
+        attention_ms = profile_events[1].elapsed_time(profile_events[2])
+        total_ms = profile_events[0].elapsed_time(profile_events[2])
+        logger.error(
+            "FlashInfer forward_decode profile: layer=%d set_kv_ms=%.3f "
+            "attention_ms=%.3f total_ms=%.3f",
+            layer.layer_id,
+            set_kv_ms,
+            attention_ms,
+            total_ms,
         )
 
         return o.view(-1, layer.tp_q_head_num * layer.head_dim)

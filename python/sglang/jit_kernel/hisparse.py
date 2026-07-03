@@ -176,3 +176,160 @@ def load_cache_to_device_buffer_dsv4_mla(
         block_size=block_size,
         num_real_reqs=num_real_reqs,
     )
+
+
+@functools.cache
+def _jit_headwise_sparse_module(
+    item_size_bytes: int,
+    block_size: int,
+    num_top_k: int,
+) -> Module:
+    template_args = make_cpp_args(block_size, num_top_k)
+    cache_args = make_cpp_args(item_size_bytes, block_size, num_top_k)
+    return load_jit(
+        "headwise_sparse_cache",
+        *cache_args,
+        cuda_files=["hisparse.cuh"],
+        cuda_wrappers=[
+            (
+                "load_headwise_cache_to_device_buffer",
+                f"load_headwise_cache_to_device_buffer<{template_args}>",
+            )
+        ],
+    )
+
+
+def load_headwise_cache_to_device_buffer_mha(
+    top_k_tokens: torch.Tensor,
+    host_cache_locs: torch.Tensor,
+    fixed_device_locs: torch.Tensor,
+    host_cache_k: torch.Tensor,
+    host_cache_v: torch.Tensor,
+    device_buffer_k: torch.Tensor,
+    device_buffer_v: torch.Tensor,
+    req_pool_indices: torch.Tensor,
+    seq_lens: torch.Tensor,
+    item_size_bytes: int,
+    num_top_k: int,
+    block_size: int = 128,
+    num_real_reqs: torch.Tensor | None = None,
+) -> None:
+    """Head-wise MHA hisparse H2D copy scaffold.
+
+    Copies K/V head vectors selected by top_k_tokens into plan-stable fixed
+    device slots. This wrapper does not update LRU state and does not handle
+    device-to-device newest-token copies.
+    """
+    if fixed_device_locs.dtype != torch.int64:
+        raise ValueError(
+            "fixed_device_locs must be torch.int64 because the CUDA kernel "
+            f"reads it as int64_t*, got {fixed_device_locs.dtype}"
+        )
+
+    module = _jit_headwise_sparse_module(
+        item_size_bytes,
+        block_size,
+        num_top_k,
+    )
+
+    if num_real_reqs is None:
+        num_real_reqs = torch.tensor(
+            [top_k_tokens.size(0)], dtype=torch.int32, device=top_k_tokens.device
+        )
+
+    module.load_headwise_cache_to_device_buffer(
+        top_k_tokens,
+        host_cache_locs,
+        fixed_device_locs,
+        host_cache_k,
+        host_cache_v,
+        device_buffer_k,
+        device_buffer_v,
+        req_pool_indices,
+        seq_lens,
+        num_real_reqs,
+        item_size_bytes,
+    )
+
+
+@functools.cache
+def _jit_prepare_headwise_tokens_module(
+    block_size: int,
+    num_top_k: int,
+    q_per_kv_group: int,
+    hash_size: int,
+) -> Module:
+    template_args = make_cpp_args(block_size, num_top_k, q_per_kv_group, hash_size)
+    cache_args = make_cpp_args(block_size, num_top_k, q_per_kv_group, hash_size)
+    return load_jit(
+        "prepare_headwise_tokens",
+        *cache_args,
+        cuda_files=["hisparse.cuh"],
+        cuda_wrappers=[
+            (
+                "prepare_headwise_tokens_cuda",
+                f"prepare_headwise_tokens_cuda<{template_args}>",
+            )
+        ],
+    )
+
+
+def prepare_headwise_tokens_cuda(
+    top_k_result: torch.Tensor,
+    req_pool_indices: torch.Tensor,
+    sparse_lens: torch.Tensor,
+    req_to_host_pool: torch.Tensor,
+    kv_head_num: int,
+    block_size: int = 256,
+    hash_size: int | None = None,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Prepare [B, KVH, K] deduplicated tokens with a hash-based CUDA union.
+
+    This is the CUDA counterpart of the Python/Torch prepare step before
+    head-wise MHA HiSparse swap-in.
+    """
+    if top_k_result.dim() != 3:
+        raise ValueError(f"top_k_result must be [B, QH, K], got {top_k_result.shape}")
+    if top_k_result.dtype != torch.int32:
+        raise ValueError(f"top_k_result must be torch.int32, got {top_k_result.dtype}")
+    if req_to_host_pool.dtype != torch.int64:
+        raise ValueError(f"req_to_host_pool must be torch.int64, got {req_to_host_pool.dtype}")
+
+    batch_size, q_head_num, num_top_k = top_k_result.shape
+    if q_head_num % kv_head_num != 0:
+        raise ValueError(f"Q heads {q_head_num} not divisible by KV heads {kv_head_num}")
+    if req_pool_indices.shape != sparse_lens.shape:
+        raise ValueError("req_pool_indices, sparse_lens must all be [B]")
+
+    q_per_kv_group = q_head_num // kv_head_num
+    if hash_size is None:
+        hash_size = 1
+        while hash_size < q_per_kv_group * num_top_k * 2:
+            hash_size *= 2
+
+    headwise_tokens = torch.empty(
+        (batch_size, kv_head_num, num_top_k),
+        dtype=torch.int32,
+        device=top_k_result.device,
+    )
+    missing_count = torch.empty(
+        (batch_size, kv_head_num),
+        dtype=torch.int32,
+        device=top_k_result.device,
+    )
+
+    module = _jit_prepare_headwise_tokens_module(
+        block_size=block_size,
+        num_top_k=num_top_k,
+        q_per_kv_group=q_per_kv_group,
+        hash_size=hash_size,
+    )
+    module.prepare_headwise_tokens_cuda(
+        top_k_result.contiguous(),
+        req_pool_indices.contiguous(),
+        sparse_lens.contiguous(),
+        req_to_host_pool,
+        headwise_tokens,
+        missing_count,
+    )
+    return headwise_tokens, missing_count

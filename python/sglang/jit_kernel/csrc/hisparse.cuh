@@ -399,6 +399,80 @@ __global__ void load_cache_to_device_buffer_kernel(
   }
 }
 
+// Head-wise MHA swap-in scaffold.
+//
+// Each block copies one (request, kv_head, topk_position) item:
+//   host_cache_{k,v}[host_loc, kv_head, :]
+//     -> device_buffer_{k,v}[device_loc, kv_head, :]
+//
+// This is intentionally simpler than load_cache_to_device_buffer_kernel:
+// it does not manage LRU state, hit detection, or device-to-device newest-token
+// copies. It is a CUDA replacement scaffold for the Python head-wise H2D path
+// in SparseFlashInferAttnBackend::_swap_in_layer_to_fixed_slots.
+template <int BLOCK_SIZE, int NUM_TOP_K, typename SeqLensT, typename ReqPoolIndicesT>
+__global__ void load_headwise_cache_to_device_buffer_kernel(
+    const int32_t* __restrict__ top_k_tokens,
+    const int64_t* __restrict__ host_cache_locs,
+    const int64_t* __restrict__ fixed_device_locs,
+    const void* __restrict__ host_cache_k,
+    const void* __restrict__ host_cache_v,
+    void* __restrict__ device_buffer_k,
+    void* __restrict__ device_buffer_v,
+    const ReqPoolIndicesT* __restrict__ req_pool_indices,
+    const SeqLensT* __restrict__ seq_lens,
+    const int32_t* __restrict__ num_real_reqs,
+    int64_t top_k_tokens_stride_0,
+    int64_t top_k_tokens_stride_1,
+    int64_t fixed_locs_stride_0,
+    int64_t fixed_locs_stride_1,
+    int64_t host_cache_locs_stride_0,
+    int64_t host_k_stride_0,
+    int64_t host_k_stride_1,
+    int64_t host_v_stride_0,
+    int64_t host_v_stride_1,
+    int64_t device_k_stride_0,
+    int64_t device_k_stride_1,
+    int64_t device_v_stride_0,
+    int64_t device_v_stride_1,
+    int64_t dtype_size_bytes,
+    int64_t item_size_bytes) {
+  const int bid = blockIdx.x;
+  const int kv_head = blockIdx.y;
+  const int topk_idx = blockIdx.z;
+  if (bid >= num_real_reqs[0]) return;
+
+  const int tid = threadIdx.x;
+  if (tid >= WARP_SIZE) return;
+  const int lane_id = tid % WARP_SIZE;
+
+  const int64_t req_idx = req_pool_indices[bid];
+  const int64_t seq_len = seq_lens[bid];
+  const int32_t token_pos =
+      top_k_tokens[bid * top_k_tokens_stride_0 + kv_head * top_k_tokens_stride_1 + topk_idx];
+
+  if (token_pos < 0 || token_pos >= seq_len) return;
+
+  const int64_t host_loc = host_cache_locs[req_idx * host_cache_locs_stride_0 + token_pos];
+  if (host_loc < 0) return;
+
+  const int64_t device_loc = fixed_device_locs[bid * fixed_locs_stride_0 + kv_head * fixed_locs_stride_1 + topk_idx];
+  if (device_loc < 0) return;
+
+  const auto src_k = static_cast<const char*>(host_cache_k) +
+                     (host_loc * host_k_stride_0 + kv_head * host_k_stride_1) * dtype_size_bytes;
+  auto dst_k = static_cast<char*>(device_buffer_k) +
+               (device_loc * device_k_stride_0 + kv_head * device_k_stride_1) * dtype_size_bytes;
+  transfer_item_warp(lane_id, src_k, dst_k, item_size_bytes);
+
+  if (host_cache_v != nullptr && device_buffer_v != nullptr) {
+    const auto src_v = static_cast<const char*>(host_cache_v) +
+                       (host_loc * host_v_stride_0 + kv_head * host_v_stride_1) * dtype_size_bytes;
+    auto dst_v = static_cast<char*>(device_buffer_v) +
+                 (device_loc * device_v_stride_0 + kv_head * device_v_stride_1) * dtype_size_bytes;
+    transfer_item_warp(lane_id, src_v, dst_v, item_size_bytes);
+  }
+}
+
 template <int BLOCK_SIZE, int NUM_TOP_K, int HOT_BUFFER_SIZE, bool IsMLA, bool IsDsv4Layout>
 void load_cache_to_device_buffer(
     tvm::ffi::TensorView top_k_tokens,
@@ -510,6 +584,240 @@ void load_cache_to_device_buffer(
             int32_t>,
         static_cast<const int32_t*>(seq_lens.data_ptr()),
         static_cast<const int32_t*>(req_pool_indices.data_ptr()));
+  }
+}
+
+template <int BLOCK_SIZE, int NUM_TOP_K>
+void load_headwise_cache_to_device_buffer(
+    tvm::ffi::TensorView top_k_tokens,
+    tvm::ffi::TensorView host_cache_locs,
+    tvm::ffi::TensorView fixed_device_locs,
+    tvm::ffi::TensorView host_cache_k,
+    tvm::ffi::TensorView host_cache_v,
+    tvm::ffi::TensorView device_buffer_k,
+    tvm::ffi::TensorView device_buffer_v,
+    tvm::ffi::TensorView req_pool_indices,
+    tvm::ffi::TensorView seq_lens,
+    tvm::ffi::TensorView num_real_reqs,
+    int64_t item_size_bytes) {
+  using namespace host;
+
+  const int64_t bs = top_k_tokens.shape()[0];
+  const int64_t kv_heads = top_k_tokens.shape()[1];
+  const auto device = LaunchKernel::resolve_device(top_k_tokens.device());
+  const dim3 grid(bs, kv_heads, NUM_TOP_K);
+
+  const int64_t dtype_size_bytes = host_cache_k.dtype().bits / 8;
+
+  auto launch = [&](auto kernel_fn, const auto* seq_lens_ptr, const auto* req_pool_indices_ptr) {
+    LaunchKernel(grid, BLOCK_SIZE, device, 0)(
+        kernel_fn,
+        static_cast<const int32_t*>(top_k_tokens.data_ptr()),
+        static_cast<const int64_t*>(host_cache_locs.data_ptr()),
+        static_cast<const int64_t*>(fixed_device_locs.data_ptr()),
+        host_cache_k.data_ptr(),
+        host_cache_v.ndim() == 0 ? (const void*)nullptr : host_cache_v.data_ptr(),
+        device_buffer_k.data_ptr(),
+        device_buffer_v.ndim() == 0 ? (void*)nullptr : device_buffer_v.data_ptr(),
+        req_pool_indices_ptr,
+        seq_lens_ptr,
+        static_cast<const int32_t*>(num_real_reqs.data_ptr()),
+        top_k_tokens.strides()[0],
+        top_k_tokens.strides()[1],
+        fixed_device_locs.strides()[0],
+        fixed_device_locs.strides()[1],
+        host_cache_locs.strides()[0],
+        host_cache_k.strides()[0],
+        host_cache_k.strides()[1],
+        host_cache_v.ndim() == 0 ? 0 : host_cache_v.strides()[0],
+        host_cache_v.ndim() == 0 ? 0 : host_cache_v.strides()[1],
+        device_buffer_k.strides()[0],
+        device_buffer_k.strides()[1],
+        device_buffer_v.ndim() == 0 ? 0 : device_buffer_v.strides()[0],
+        device_buffer_v.ndim() == 0 ? 0 : device_buffer_v.strides()[1],
+        dtype_size_bytes,
+        item_size_bytes);
+  };
+
+  const auto seq_dtype = seq_lens.dtype();
+  const auto rpi_dtype = req_pool_indices.dtype();
+  const bool seq_is_i64 = (seq_dtype.code == kDLInt && seq_dtype.bits == 64);
+  const bool rpi_is_i64 = (rpi_dtype.code == kDLInt && rpi_dtype.bits == 64);
+
+  if (seq_is_i64 && rpi_is_i64) {
+    launch(
+        load_headwise_cache_to_device_buffer_kernel<BLOCK_SIZE, NUM_TOP_K, int64_t, int64_t>,
+        static_cast<const int64_t*>(seq_lens.data_ptr()),
+        static_cast<const int64_t*>(req_pool_indices.data_ptr()));
+  } else if (seq_is_i64 && !rpi_is_i64) {
+    launch(
+        load_headwise_cache_to_device_buffer_kernel<BLOCK_SIZE, NUM_TOP_K, int64_t, int32_t>,
+        static_cast<const int64_t*>(seq_lens.data_ptr()),
+        static_cast<const int32_t*>(req_pool_indices.data_ptr()));
+  } else if (!seq_is_i64 && rpi_is_i64) {
+    launch(
+        load_headwise_cache_to_device_buffer_kernel<BLOCK_SIZE, NUM_TOP_K, int32_t, int64_t>,
+        static_cast<const int32_t*>(seq_lens.data_ptr()),
+        static_cast<const int64_t*>(req_pool_indices.data_ptr()));
+  } else {
+    launch(
+        load_headwise_cache_to_device_buffer_kernel<BLOCK_SIZE, NUM_TOP_K, int32_t, int32_t>,
+        static_cast<const int32_t*>(seq_lens.data_ptr()),
+        static_cast<const int32_t*>(req_pool_indices.data_ptr()));
+  }
+}
+
+template <int BLOCK_SIZE, int NUM_TOP_K, int Q_PER_KV_GROUP, int HASH_SIZE, typename ReqPoolIndicesT, typename SparseLensT>
+__global__ void prepare_headwise_tokens_kernel(
+    const int32_t* __restrict__ top_k_result,
+    const ReqPoolIndicesT* __restrict__ req_pool_indices,
+    const SparseLensT* __restrict__ sparse_lens,
+    const int64_t* __restrict__ req_to_host_pool,
+    int32_t* __restrict__ headwise_tokens,
+    int32_t* __restrict__ missing_count,
+    int64_t top_k_stride_0,
+    int64_t top_k_stride_1,
+    int64_t req_to_host_stride_0,
+    int64_t headwise_stride_0,
+    int64_t headwise_stride_1) {
+  const int bid = blockIdx.x;
+  const int kv_head = blockIdx.y;
+  const int tid = threadIdx.x;
+
+  extern __shared__ int32_t smem[];
+  int32_t* hash_table = smem;
+  int32_t* write_count = hash_table + HASH_SIZE;
+  int32_t* miss_count = write_count + 1;
+
+  for (int i = tid; i < HASH_SIZE; i += BLOCK_SIZE) {
+    hash_table[i] = HASH_EMPTY;
+  }
+  if (tid == 0) {
+    *write_count = 0;
+    *miss_count = 0;
+  }
+  for (int i = tid; i < NUM_TOP_K; i += BLOCK_SIZE) {
+    headwise_tokens[bid * headwise_stride_0 + kv_head * headwise_stride_1 + i] = -1;
+  }
+  __syncthreads();
+
+  if (tid == 0) {
+    missing_count[bid * gridDim.y + kv_head] = 0;
+  }
+
+  const int64_t req_idx = req_pool_indices[bid];
+  const int selected_count =
+      sparse_lens[bid] < NUM_TOP_K ? static_cast<int>(sparse_lens[bid]) : NUM_TOP_K;
+  const int q_head_start = kv_head * Q_PER_KV_GROUP;
+  const int total_candidates = Q_PER_KV_GROUP * selected_count;
+
+  for (int linear_idx = tid; linear_idx < total_candidates; linear_idx += BLOCK_SIZE) {
+    const int q_offset = linear_idx / selected_count;
+    const int topk_idx = linear_idx - q_offset * selected_count;
+    const int q_head = q_head_start + q_offset;
+    const int32_t token =
+        top_k_result[bid * top_k_stride_0 + q_head * top_k_stride_1 + topk_idx];
+    if (token < 0) {
+      continue;
+    }
+
+    bool inserted = false;
+    int slot = hash_slot(token, HASH_SIZE);
+    for (int probe = 0; probe < HASH_SIZE; ++probe) {
+      int32_t old = atomicCAS(hash_table + slot, HASH_EMPTY, token);
+      if (old == HASH_EMPTY) {
+        inserted = true;
+        break;
+      }
+      if (old == token) {
+        break;
+      }
+      slot += 1;
+      if (slot == HASH_SIZE) {
+        slot = 0;
+      }
+    }
+
+    if (!inserted) {
+      continue;
+    }
+
+    const int64_t host_loc = req_to_host_pool[req_idx * req_to_host_stride_0 + token];
+    if (host_loc < 0) {
+      atomicAdd(miss_count, 1);
+      continue;
+    }
+
+    const int out_idx = atomicAdd(write_count, 1);
+    if (out_idx < selected_count) {
+      headwise_tokens[bid * headwise_stride_0 + kv_head * headwise_stride_1 + out_idx] = token;
+    }
+  }
+  __syncthreads();
+
+  if (tid == 0) {
+    missing_count[bid * gridDim.y + kv_head] = *miss_count;
+  }
+}
+
+template <int BLOCK_SIZE, int NUM_TOP_K, int Q_PER_KV_GROUP, int HASH_SIZE>
+void prepare_headwise_tokens_cuda(
+    tvm::ffi::TensorView top_k_result,
+    tvm::ffi::TensorView req_pool_indices,
+    tvm::ffi::TensorView sparse_lens,
+    tvm::ffi::TensorView req_to_host_pool,
+    tvm::ffi::TensorView headwise_tokens,
+    tvm::ffi::TensorView missing_count) {
+  using namespace host;
+
+  const int64_t bs = top_k_result.shape()[0];
+  const int64_t q_heads = top_k_result.shape()[1];
+  const int64_t kv_heads = q_heads / Q_PER_KV_GROUP;
+  const auto device = LaunchKernel::resolve_device(top_k_result.device());
+  const dim3 grid(bs, kv_heads);
+  const size_t smem_bytes = (HASH_SIZE + 2) * sizeof(int32_t);
+
+  auto launch = [&](auto kernel_fn, const auto* rpi_ptr, const auto* sparse_lens_ptr) {
+    LaunchKernel(grid, BLOCK_SIZE, device, smem_bytes)(
+        kernel_fn,
+        static_cast<const int32_t*>(top_k_result.data_ptr()),
+        rpi_ptr,
+        sparse_lens_ptr,
+        static_cast<const int64_t*>(req_to_host_pool.data_ptr()),
+        static_cast<int32_t*>(headwise_tokens.data_ptr()),
+        static_cast<int32_t*>(missing_count.data_ptr()),
+        top_k_result.strides()[0],
+        top_k_result.strides()[1],
+        req_to_host_pool.strides()[0],
+        headwise_tokens.strides()[0],
+        headwise_tokens.strides()[1]);
+  };
+
+  const auto rpi_dtype = req_pool_indices.dtype();
+  const auto lens_dtype = sparse_lens.dtype();
+  const bool rpi_is_i64 = (rpi_dtype.code == kDLInt && rpi_dtype.bits == 64);
+  const bool lens_is_i64 = (lens_dtype.code == kDLInt && lens_dtype.bits == 64);
+
+  if (rpi_is_i64 && lens_is_i64) {
+    launch(
+        prepare_headwise_tokens_kernel<BLOCK_SIZE, NUM_TOP_K, Q_PER_KV_GROUP, HASH_SIZE, int64_t, int64_t>,
+        static_cast<const int64_t*>(req_pool_indices.data_ptr()),
+        static_cast<const int64_t*>(sparse_lens.data_ptr()));
+  } else if (rpi_is_i64 && !lens_is_i64) {
+    launch(
+        prepare_headwise_tokens_kernel<BLOCK_SIZE, NUM_TOP_K, Q_PER_KV_GROUP, HASH_SIZE, int64_t, int32_t>,
+        static_cast<const int64_t*>(req_pool_indices.data_ptr()),
+        static_cast<const int32_t*>(sparse_lens.data_ptr()));
+  } else if (!rpi_is_i64 && lens_is_i64) {
+    launch(
+        prepare_headwise_tokens_kernel<BLOCK_SIZE, NUM_TOP_K, Q_PER_KV_GROUP, HASH_SIZE, int32_t, int64_t>,
+        static_cast<const int32_t*>(req_pool_indices.data_ptr()),
+        static_cast<const int64_t*>(sparse_lens.data_ptr()));
+  } else {
+    launch(
+        prepare_headwise_tokens_kernel<BLOCK_SIZE, NUM_TOP_K, Q_PER_KV_GROUP, HASH_SIZE, int32_t, int32_t>,
+        static_cast<const int32_t*>(req_pool_indices.data_ptr()),
+        static_cast<const int32_t*>(sparse_lens.data_ptr()));
   }
 }
 

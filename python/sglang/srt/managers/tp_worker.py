@@ -70,6 +70,9 @@ class BaseTpWorker(ABC):
     def model_runner(self) -> "ModelRunner":
         pass
 
+    def request_finished_sparse_algorithm(self, req_pool_idx: int):
+        pass
+
     @property
     def sliding_window_size(self) -> Optional[int]:
         return self.model_runner.sliding_window_size
@@ -412,6 +415,25 @@ class TpModelWorker(BaseTpWorker):
 
     def register_hisparse_coordinator(self, coordinator):
         self.model_runner.hisparse_coordinator = coordinator
+
+    def request_finished_sparse_algorithm(self, req_pool_idx: int):
+        backends = []
+        for backend in [
+            getattr(self.model_runner, "attn_backend", None),
+            getattr(self.model_runner, "decode_attn_backend", None),
+        ]:
+            if backend is not None:
+                backends.append(backend)
+        backends.extend(getattr(self.model_runner, "decode_attn_backend_group", []))
+
+        seen = set()
+        for backend in backends:
+            backend_id = id(backend)
+            if backend_id in seen:
+                continue
+            seen.add(backend_id)
+            if hasattr(backend, "request_finished"):
+                backend.request_finished(req_pool_idx)
 
     def get_worker_info(self):
         return (

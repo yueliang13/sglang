@@ -277,3 +277,10 @@ sgl-kernel/csrc/**/*_musa/
 *.npz
 artifacts/
 .claude/scheduled_tasks.lock
+
+# sparsekvswap
+demo/*.log
+humanize_docs/
+Quest/
+quest_kernel_install/
+fused_quest/

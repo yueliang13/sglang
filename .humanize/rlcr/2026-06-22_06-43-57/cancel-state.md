@@ -13,7 +13,7 @@ base_branch: rlcr-ivf-base
 base_commit: 4fbc592557d95f525debb22bffcf9f745f7628b0
 review_started: false
 ask_codex_question: true
-session_id:
+session_id: a36e75b9-93ff-46c0-b577-b7aef23924d0
 agent_teams: false
 privacy_mode: true
 bitlesson_required: true

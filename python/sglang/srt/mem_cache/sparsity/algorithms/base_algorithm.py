@@ -102,6 +102,10 @@ class BaseSparseAlgorithm(ABC):
         """
         pass
 
+    def request_finished(self, req_pool_idx: int):
+        """Release per-request sparse algorithm metadata."""
+        pass
+
     @abstractmethod
     def retrieve_topk(
         self,
@@ -109,7 +113,8 @@ class BaseSparseAlgorithm(ABC):
         layer_id: int,
         req_pool_indices: torch.Tensor,
         sparse_mask: torch.Tensor,
-        **kwargs,
+        seq_lens: torch.Tensor,
+        start_lens: torch.Tensor,
     ) -> tuple:
         """
         Retrieve top-k important KV indices for sparse attention.
@@ -163,7 +168,6 @@ class BaseSparseAlgorithmImpl(BaseSparseAlgorithm):
     def __init__(self, config, device: torch.device, **kwargs):
         super().__init__(config, device, **kwargs)
         self.sparsity_ratio = config.sparse_extra_config.get("sparsity_ratio", 0.7)
-        self.num_recent_pages = config.sparse_extra_config.get("num_recent_pages", 4)
         self.page_size = config.page_size
 
     def initialize_representation_pool(
@@ -321,7 +325,7 @@ class BaseSparseAlgorithmImpl(BaseSparseAlgorithm):
             start_len = int(start_lens[i].item())
             candidate_len = int(seq_lens[i].item()) - start_len
             num_pages = (candidate_len + self.page_size - 1) // self.page_size
-            if num_pages <= self.num_recent_pages:
+            if num_pages <= 0:
                 per_request_indices.append(
                     torch.empty(0, device=device, dtype=torch.int32)
                 )
@@ -343,33 +347,19 @@ class BaseSparseAlgorithmImpl(BaseSparseAlgorithm):
                 queries[i : i + 1],
             )
 
-            recent_start = max(num_pages - self.num_recent_pages, 0)
-            scores = scores.clone()
-            scores[:, recent_start:] = float("-inf")
-
-            recent_idx = start_page + torch.arange(
-                recent_start, recent_start + self.num_recent_pages, device=device
-            )
-            recent_idx = recent_idx[recent_idx < start_page + num_pages]
-            target_pages = max(
+            target_pages = min(
                 max(self.config.top_k // self.page_size, 1),
-                len(recent_idx),
+                num_pages,
             )
-            history_k = min(
-                max(target_pages - len(recent_idx), 0),
-                recent_start,
-            )
-            if history_k > 0:
+            if target_pages > 0:
                 topk_idx = torch.topk(
-                    scores, k=history_k, dim=1, sorted=False
+                    scores, k=target_pages, dim=1, sorted=False
                 )[1].squeeze(0)
                 topk_idx = topk_idx + start_page
             else:
                 topk_idx = torch.empty(0, dtype=torch.int64, device=device)
 
-            combined = (
-                torch.cat([topk_idx, recent_idx], dim=0).sort()[0].to(torch.int32)
-            )
+            combined = topk_idx.sort()[0].to(torch.int32)
 
             per_request_indices.append(combined)
             per_request_lengths.append(int(combined.numel()))

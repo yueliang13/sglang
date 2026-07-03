@@ -9,7 +9,6 @@ Each backend supports two operators: extend (i.e. prefill with cached prefix) an
 
 import logging
 import os
-from copy import copy
 from dataclasses import dataclass
 from enum import Enum, auto
 from functools import partial
@@ -17,6 +16,15 @@ from typing import TYPE_CHECKING, Callable, List, Optional, Union
 
 import torch
 
+try:
+    from sglang.jit_kernel.headwise_pages_to_tokens import headwise_pages_to_tokens
+except Exception:
+    headwise_pages_to_tokens = None
+
+from sglang.jit_kernel.hisparse import (
+    load_headwise_cache_to_device_buffer_mha,
+    prepare_headwise_tokens_cuda,
+)
 from sglang.kernel_api_logging import debug_kernel_api
 from sglang.srt.compilation.piecewise_context_manager import is_in_piecewise_cuda_graph
 from sglang.srt.dllm.config import DllmConfig
@@ -29,6 +37,18 @@ from sglang.srt.mem_cache.swa_memory_pool import SWATokenToKVPoolAllocator
 from sglang.srt.mem_cache.sparsity.core.algorithm_runtime import (
     SparseAlgorithmRuntime,
 )
+try:
+    from sglang.srt.mem_cache.sparsity.algorithms.quest_headwise_tilelang_kernel import (
+        quest_headwise_score,
+    )
+except Exception:
+    quest_headwise_score = None
+
+try:
+    import quest._kernels as quest_kernels
+except Exception:
+    quest_kernels = None
+
 from sglang.srt.model_executor.forward_batch_info import ForwardBatch, ForwardMode
 from sglang.srt.speculative.spec_info import SpecInput
 from sglang.srt.utils import (
@@ -217,6 +237,7 @@ class SparseFlashInferAttnBackend(AttentionBackend):
         else:
             self.workspace_buffer = global_workspace_buffer
         max_bs = model_runner.req_to_token_pool.size
+        self.max_bs = max_bs
         if kv_indptr_buf is None:
             self.kv_indptr = [
                 torch.zeros(
@@ -305,6 +326,9 @@ class SparseFlashInferAttnBackend(AttentionBackend):
         self.sparse_prefill_lens: Optional[torch.Tensor] = None
         self.sparse_sink_lens: Optional[torch.Tensor] = None
         self.sparse_fixed_device_locs: Optional[torch.Tensor] = None
+        self.last_decode_kv_indptr: Optional[torch.Tensor] = None
+        self.last_decode_kv_indices: Optional[torch.Tensor] = None
+        self.last_decode_kv_last_page_len: Optional[torch.Tensor] = None
         self.sparse_algorithm_runtime = SparseAlgorithmRuntime(
             model_runner=model_runner,
             token_to_kv_pool=model_runner.token_to_kv_pool,
@@ -317,10 +341,77 @@ class SparseFlashInferAttnBackend(AttentionBackend):
                 "optimal", True
             )
         )
+        self.quest_score_buffer: Optional[torch.Tensor] = None
+        if (
+            self.sparse_algorithm_runtime.enabled
+            and self.sparse_algorithm_runtime.config.algorithm == "quest_headwise"
+        ):
+            max_q_heads = (
+                model_runner.model_config.num_attention_heads
+                // get_attention_tp_size()
+            )
+            max_candidate_pages = max(
+                self.sparse_algorithm_runtime.config.top_k
+                // self.sparse_algorithm_runtime.config.page_size,
+                1,
+            )
+            self.quest_score_buffer = torch.empty(
+                (max_bs, max_q_heads, max_candidate_pages),
+                dtype=model_runner.dtype,
+                device=model_runner.device,
+            )
 
         self.decode_cuda_graph_metadata = {}
         self.prefill_cuda_graph_metadata = {}  # For verify
         self.draft_extend_cuda_graph_metadata = {}  # For draft extend
+
+    def request_finished(self, req_pool_idx: int):
+        self.sparse_algorithm_runtime.request_finished(req_pool_idx)
+
+    def _maybe_dump_decode_attention_input(
+        self,
+        *,
+        layer: RadixAttention,
+        q_view: torch.Tensor,
+        kv_buffer: tuple[torch.Tensor, torch.Tensor],
+    ) -> None:
+        dump_dir = os.environ.get("SGLANG_DUMP_SPARSEFLASHINFER_DECODE")
+        if not dump_dir:
+            return
+        if self.last_decode_kv_indptr is None or self.last_decode_kv_indices is None:
+            return
+
+        os.makedirs(dump_dir, exist_ok=True)
+        kv_indptr = self.last_decode_kv_indptr.detach()
+        kv_indices = self.last_decode_kv_indices.detach()
+        kv_last_page_len = self.last_decode_kv_last_page_len.detach()
+        kv_entries = int(kv_indptr[-1].item())
+        valid_kv_indices = kv_indices[:kv_entries].to(torch.long)
+        k_buffer, v_buffer = kv_buffer
+
+        payload = {
+            "layer_id": layer.layer_id,
+            "q": q_view.detach().cpu(),
+            "selected_k": k_buffer.index_select(0, valid_kv_indices).detach().cpu(),
+            "selected_v": v_buffer.index_select(0, valid_kv_indices).detach().cpu(),
+            "kv_indices": kv_indices[:kv_entries].detach().cpu(),
+            "kv_indptr": kv_indptr.detach().cpu(),
+            "kv_last_page_len": kv_last_page_len.detach().cpu(),
+            "k_shape": tuple(k_buffer.shape),
+            "v_shape": tuple(v_buffer.shape),
+            "k_stride": tuple(k_buffer.stride()),
+            "v_stride": tuple(v_buffer.stride()),
+            "dtype": str(k_buffer.dtype),
+            "num_q_heads": layer.tp_q_head_num,
+            "num_kv_heads": layer.tp_k_head_num,
+            "head_dim": layer.head_dim,
+            "sm_scale": layer.scaling,
+            "logits_soft_cap": layer.logit_cap,
+            "k_scale": layer.k_scale_float,
+            "v_scale": layer.v_scale_float,
+        }
+        path = os.path.join(dump_dir, f"layer_{layer.layer_id:03d}.pt")
+        torch.save(payload, path)
 
     def _process_multi_item_scoring(
         self, forward_batch: ForwardBatch
@@ -958,62 +1049,89 @@ class SparseFlashInferAttnBackend(AttentionBackend):
                 forward_batch.token_to_kv_pool.set_kv_buffer(
                     layer, cache_loc, k, v, layer.k_scale, layer.v_scale
                 )
-        self.sparse_algorithm_runtime.update_representations(
-            layer=layer,
-            forward_batch=forward_batch,
-            k_buffer=forward_batch.token_to_kv_pool.get_key_buffer(layer.layer_id),
-        )
-        profile_events[1].record()
 
         coordinator = forward_batch.hisparse_coordinator
         if coordinator is None:
             raise RuntimeError(
                 "SparseFlashInfer decode requires a HiSparse coordinator."
             )
-        if (
-            self.sparse_decode_lens is None
-            or self.sparse_prefill_lens is None
-            or self.sparse_sink_lens is None
-            or self.sparse_fixed_device_locs is None
-        ):
-            raise RuntimeError("SparseFlashInfer fixed KV slots are not initialized.")
+        # if (
+        #     self.sparse_decode_lens is None
+        #     or self.sparse_prefill_lens is None
+        #     or self.sparse_sink_lens is None
+        #     or self.sparse_fixed_device_locs is None
+        # ):
+        #     raise RuntimeError("SparseFlashInfer fixed KV slots are not initialized.")
 
-        eligible_history_lens = (
-            self.sparse_prefill_lens - self.sparse_sink_lens
+        profile_events[1].record()
+        # 默认前提会全部需要稀疏，并且长度默认是满足TopK约束
+        top_k_result = self._select_top_k_token_positions_fused_quest_headwise(
+            q=q,
+            seq_lens=self.sparse_prefill_lens,
+            start_lens=self.sparse_sink_lens,
+            sparse_lens=self.sparse_decode_lens,
+            layer=layer,
+            forward_batch=forward_batch,
         )
-        sparse_mask = self.sparse_decode_lens < eligible_history_lens
-        if torch.any(sparse_mask):
-            history_forward_batch = copy(forward_batch)
-            history_forward_batch.seq_lens = self.sparse_prefill_lens
-            history_forward_batch.sparse_start_lens = self.sparse_sink_lens
-            top_k_result = self._select_top_k_token_positions(
-                q=q,
-                seq_lens=self.sparse_prefill_lens,
-                sparse_lens=self.sparse_decode_lens,
-                sparse_mask=sparse_mask,
-                layer=layer,
-                forward_batch=history_forward_batch,
-            )
-        else:
-            top_k_result = None
+        # else:
+        #     top_k_result = None
         profile_events[2].record()
-        if top_k_result is not None:
-            self._swap_in_layer_to_fixed_slots(
-                coordinator=coordinator,
-                req_pool_indices=forward_batch.req_pool_indices,
-                seq_lens=forward_batch.seq_lens,
-                sparse_lens=self.sparse_decode_lens,
-                sparse_mask=sparse_mask,
-                top_k_result=top_k_result,
-                fixed_device_locs=self.sparse_fixed_device_locs,
-                layer_id=layer.layer_id,
-            )
-        profile_events[3].record()
+        # swap_stats = {}
+        swap_stats = self._swap_in_layer_to_fixed_slots(
+            coordinator=coordinator,
+            req_pool_indices=forward_batch.req_pool_indices,
+            seq_lens=forward_batch.seq_lens,
+            sparse_lens=self.sparse_decode_lens,
+            top_k_result=top_k_result,
+            fixed_device_locs=self.sparse_fixed_device_locs,
+            layer_id=layer.layer_id,
+        )
 
+        for batch_idx, req_pool_idx in enumerate(
+            forward_batch.req_pool_indices.tolist()
+        ):
+            sink_count = int(self.sparse_sink_lens[batch_idx].item())
+            topk_count = int(self.sparse_decode_lens[batch_idx].item())
+            prefill_count = int(self.sparse_prefill_lens[batch_idx].item())
+            seq_count = int(forward_batch.seq_lens[batch_idx].item())
+            recent_count = max(seq_count - prefill_count, 0)
+            attention_count = sink_count + topk_count + recent_count
+            logger.error(
+                "MHA HiSparse attention length summary: layer=%d req_pool_idx=%d "
+                "attention_sink=%d attention_topk=%d attention_recent=%d "
+                "attention_total=%d",
+                layer.layer_id,
+                int(req_pool_idx),
+                sink_count,
+                topk_count,
+                recent_count,
+                attention_count,
+            )
+
+        torch.cuda.synchronize()
+        kv_buffer = forward_batch.token_to_kv_pool.get_kv_buffer(layer.layer_id)
+        # logger.error(
+        #     "MHA HiSparse KV buffer metadata: layer=%d k_shape=%s k_stride=%s "
+        #     "k_dtype=%s v_shape=%s v_stride=%s v_dtype=%s",
+        #     layer.layer_id,
+        #     tuple(kv_buffer[0].shape),
+        #     kv_buffer[0].stride(),
+        #     kv_buffer[0].dtype,
+        #     tuple(kv_buffer[1].shape),
+        #     kv_buffer[1].stride(),
+        #     kv_buffer[1].dtype,
+        # )
+        profile_events[3].record()
         # Call the wrapped function
+        q_view = q.contiguous().view(-1, layer.tp_q_head_num, layer.head_dim)
+        # self._maybe_dump_decode_attention_input(
+        #     layer=layer,
+        #     q_view=q_view,
+        #     kv_buffer=kv_buffer,
+        # )
         o = decode_wrapper.forward(
-            q.contiguous().view(-1, layer.tp_q_head_num, layer.head_dim),
-            forward_batch.token_to_kv_pool.get_kv_buffer(layer.layer_id),
+            q_view,
+            kv_buffer,
             sm_scale=layer.scaling,
             logits_soft_cap=layer.logit_cap,
             # Must use _float to avoid device-to-host copy that breaks cuda graph capture.
@@ -1041,40 +1159,90 @@ class SparseFlashInferAttnBackend(AttentionBackend):
 
         return o.view(-1, layer.tp_q_head_num * layer.head_dim)
 
-    # TODO: implement kernel
-    def _select_top_k_token_positions(
+    def _select_top_k_token_positions_fused_quest_headwise(
         self,
         q: torch.Tensor,
         seq_lens: torch.Tensor,
+        start_lens: torch.Tensor,
         sparse_lens: torch.Tensor,
-        sparse_mask: torch.Tensor,
         layer: RadixAttention,
         forward_batch: ForwardBatch,
-    ) -> torch.Tensor:
-        """Return request-local token positions selected for the current layer.
+    ) -> Optional[torch.Tensor]:
+        runtime = self.sparse_algorithm_runtime
+        # if (
+        #     not runtime.enabled
+        #     or runtime.config.algorithm != "quest_headwise"
+        #     or headwise_pages_to_tokens is None
+        # ):
+        #     return None
 
-        TODO: Replace this sequential reference policy with the query-dependent
-        sparse selection algorithm.
-        """
-        if self.sparse_algorithm_runtime.enabled:
-            return self.sparse_algorithm_runtime.select_token_positions(
-                queries=q.contiguous().view(
-                    -1, layer.tp_q_head_num, layer.head_dim
-                ),
-                layer=layer,
-                forward_batch=forward_batch,
-                target_lens=sparse_lens,
-                sparse_mask=sparse_mask,
-            )
+        algorithm = runtime.algorithm
+        # if (
+        #     getattr(algorithm, "cached_candidate_pages", None) is None
+        #     or getattr(algorithm, "cached_candidate_page_lens", None) is None
+        #     or getattr(algorithm, "cached_candidate_start_pages", None) is None
+        # ):
+        #     return None
 
-        del q, layer, sparse_mask
-        max_k = int(sparse_lens.max().item())
-        token_positions = torch.arange(
-            max_k, dtype=torch.int32, device=seq_lens.device
+        profile_events = [torch.cuda.Event(enable_timing=True) for _ in range(5)]
+        profile_events[0].record()
+
+        req_pool_indices = forward_batch.req_pool_indices
+        q_view = q.view(-1, layer.tp_q_head_num, layer.head_dim)
+        candidate_page_lens = algorithm.cached_candidate_page_lens[req_pool_indices]
+        candidate_start_pages = algorithm.cached_candidate_start_pages[
+            req_pool_indices
+        ]
+        profile_events[1].record()
+
+        batch_metadata = algorithm.cached_quest_metadata_data[layer.layer_id][
+            req_pool_indices
+        ]
+        max_candidate_pages = batch_metadata.shape[1]
+        scores = self.quest_score_buffer[
+            : q_view.shape[0], : q_view.shape[1], :max_candidate_pages
+        ]
+        quest_kernels.estimate_attn_score_fixed(
+            q_view,
+            scores,
+            batch_metadata,
+            candidate_page_lens.to(torch.int32).contiguous(),
         )
-        top_k_result = token_positions.unsqueeze(0).expand(len(seq_lens), -1).clone()
-        top_k_result.masked_fill_(
-            token_positions.unsqueeze(0) >= sparse_lens.unsqueeze(1), -1
+        scores = scores.to(torch.float32)
+
+        profile_events[2].record()
+
+        selected_pages = torch.topk(
+            scores, k=algorithm.topk_pages, dim=-1, sorted=False
+        ).indices
+        selected_pages = selected_pages + candidate_start_pages[:, None, None].to(
+            selected_pages.dtype
+        )
+        profile_events[3].record()
+
+        top_k_result = headwise_pages_to_tokens(
+            selected_pages=selected_pages,
+            valid_page_lens=candidate_page_lens,
+            seq_lens=seq_lens,
+            target_lens=sparse_lens,
+            start_lens=start_lens,
+            page_size=runtime.config.page_size,
+        )
+        if top_k_result is None:
+            return None
+        profile_events[4].record()
+        profile_events[4].synchronize()
+
+        logger.error(
+            "MHA HiSparse fused quest_headwise topk profile: layer=%d "
+            "candidate_ms=%.3f score_ms=%.3f torch_topk_ms=%.3f "
+            "pages_to_tokens_ms=%.3f total_ms=%.3f",
+            layer.layer_id,
+            profile_events[0].elapsed_time(profile_events[1]),
+            profile_events[1].elapsed_time(profile_events[2]),
+            profile_events[2].elapsed_time(profile_events[3]),
+            profile_events[3].elapsed_time(profile_events[4]),
+            profile_events[0].elapsed_time(profile_events[4]),
         )
         return top_k_result
 
@@ -1085,12 +1253,14 @@ class SparseFlashInferAttnBackend(AttentionBackend):
         req_pool_indices: torch.Tensor,
         seq_lens: torch.Tensor,
         sparse_lens: torch.Tensor,
-        sparse_mask: torch.Tensor,
         top_k_result: torch.Tensor,
         fixed_device_locs: torch.Tensor,
         layer_id: int,
-    ) -> None:
+    ) -> dict[int, dict[str, int]]:
         """Load one layer's selected host KV into plan-stable device slots."""
+        profile_events = [torch.cuda.Event(enable_timing=True) for _ in range(3)]
+        profile_events[0].record()
+
         host_k = coordinator.mem_pool_host.k_buffer[layer_id]
         host_v = coordinator.mem_pool_host.v_buffer[layer_id]
         device_k = coordinator.mem_pool_device.k_buffer[layer_id]
@@ -1110,10 +1280,145 @@ class SparseFlashInferAttnBackend(AttentionBackend):
                 f"Q heads {q_head_num} not divisible by KV heads {kv_head_num}"
             )
         q_per_kv_group = q_head_num // kv_head_num
+        swap_stats = {}
+        batch_size = len(req_pool_indices)
+        num_top_k = top_k_result.shape[-1]
+        for batch_idx in range(batch_size):
+            req_idx = int(req_pool_indices[batch_idx].item())
+            selected_count = int(sparse_lens[batch_idx].item())
+            req_stats = {
+                "topk_slots": selected_count,
+                "selected_head_values": 0,
+                "h2d_head_values": 0,
+                "d2d_head_values": 0,
+            }
+            swap_stats[req_idx] = req_stats
 
-        for batch_idx in range(len(req_pool_indices)):
-            if not bool(sparse_mask[batch_idx].item()):
-                continue
+        try:
+            headwise_tokens, missing_count = prepare_headwise_tokens_cuda(
+                top_k_result=top_k_result.to(torch.int32).contiguous(),
+                req_pool_indices=req_pool_indices,
+                sparse_lens=sparse_lens,
+                req_to_host_pool=coordinator.req_to_host_pool,
+                kv_head_num=kv_head_num,
+                block_size=256,
+            )
+        except Exception as exc:
+            logger.error(
+                "MHA HiSparse CUDA prepare failed, falling back to torch prepare: "
+                "layer=%d error=%s",
+                layer_id,
+                exc,
+            )
+            headwise_tokens = self._prepare_headwise_tokens_torch(
+                coordinator=coordinator,
+                req_pool_indices=req_pool_indices,
+                sparse_lens=sparse_lens,
+                top_k_result=top_k_result,
+                kv_head_num=kv_head_num,
+                q_per_kv_group=q_per_kv_group,
+                layer_id=layer_id,
+            )
+            missing_count = None
+
+        if missing_count is not None and torch.any(missing_count > 0):
+            bad_pos = torch.nonzero(missing_count > 0, as_tuple=False)[:16]
+            bad_values = missing_count[
+                bad_pos[:, 0], bad_pos[:, 1]
+            ].detach().cpu().tolist()
+            raise RuntimeError(
+                "Selected Top-K KV is not available in the host pool: "
+                f"layer={layer_id} bad_positions={bad_pos.tolist()} "
+                f"missing_count={bad_values}"
+            )
+        profile_events[1].record()
+
+        kv_pool_size = int(coordinator.mem_pool_device.size)
+        for batch_idx in range(batch_size):
+            req_idx = int(req_pool_indices[batch_idx].item())
+            selected_count = int(sparse_lens[batch_idx].item())
+            selected_head_tokens = headwise_tokens[batch_idx, :, :selected_count]
+            if torch.any(selected_head_tokens < 0):
+                bad_pos = torch.nonzero(
+                    selected_head_tokens < 0, as_tuple=False
+                )[:16]
+                raise RuntimeError(
+                    "MHA HiSparse swap-in did not fill all fixed Top-K slots: "
+                    f"layer={layer_id} req_pool_idx={req_idx} "
+                    f"selected_count={selected_count} bad_positions={bad_pos.tolist()}"
+                )
+            selected_device_locs = fixed_device_locs[
+                batch_idx, :, :selected_count
+            ]
+            invalid_device_locs = (
+                (selected_device_locs <= 0) | (selected_device_locs >= kv_pool_size)
+            )
+            if torch.any(invalid_device_locs):
+                bad_pos = torch.nonzero(invalid_device_locs, as_tuple=False)[:16]
+                bad_values = selected_device_locs[
+                    bad_pos[:, 0], bad_pos[:, 1]
+                ].detach().cpu().tolist()
+                raise RuntimeError(
+                    "MHA HiSparse swap-in has invalid fixed device slots: "
+                    f"layer={layer_id} req_pool_idx={req_idx} "
+                    f"kv_pool_size={kv_pool_size} bad_positions={bad_pos.tolist()} "
+                    f"bad_values={bad_values}"
+                )
+
+        load_headwise_cache_to_device_buffer_mha(
+            top_k_tokens=headwise_tokens,
+            host_cache_locs=coordinator.req_to_host_pool,
+            fixed_device_locs=fixed_device_locs,
+            host_cache_k=host_k,
+            host_cache_v=host_v,
+            device_buffer_k=device_k,
+            device_buffer_v=device_v,
+            req_pool_indices=req_pool_indices,
+            seq_lens=seq_lens,
+            item_size_bytes=host_k.shape[-1] * host_k.element_size(),
+            num_top_k=num_top_k,
+            block_size=128,
+        )
+        profile_events[2].record()
+        profile_events[2].synchronize()
+
+        prepare_ms = profile_events[0].elapsed_time(profile_events[1])
+        kernel_ms = profile_events[1].elapsed_time(profile_events[2])
+        total_ms = profile_events[0].elapsed_time(profile_events[2])
+        logger.error(
+            "MHA HiSparse swap-in profile: layer=%d prepare_torch_ms=%.3f "
+            "swap_kernel_ms=%.3f total_ms=%.3f batch=%d kv_heads=%d top_k=%d",
+            layer_id,
+            prepare_ms,
+            kernel_ms,
+            total_ms,
+            batch_size,
+            kv_head_num,
+            num_top_k,
+        )
+
+        return swap_stats
+
+    def _prepare_headwise_tokens_torch(
+        self,
+        *,
+        coordinator,
+        req_pool_indices: torch.Tensor,
+        sparse_lens: torch.Tensor,
+        top_k_result: torch.Tensor,
+        kv_head_num: int,
+        q_per_kv_group: int,
+        layer_id: int,
+    ) -> torch.Tensor:
+        batch_size = len(req_pool_indices)
+        num_top_k = top_k_result.shape[-1]
+        headwise_tokens = torch.full(
+            (batch_size, kv_head_num, num_top_k),
+            -1,
+            dtype=torch.int32,
+            device=top_k_result.device,
+        )
+        for batch_idx in range(batch_size):
             req_idx = int(req_pool_indices[batch_idx].item())
             selected_count = int(sparse_lens[batch_idx].item())
             for kv_head_idx in range(kv_head_num):
@@ -1129,99 +1434,28 @@ class SparseFlashInferAttnBackend(AttentionBackend):
                     # TODO: Expand the per-request device buffer so the full
                     # Q-head union can be retained instead of truncating it.
                     selected_tokens = selected_tokens[:selected_count]
-                logger.error(
-                    "MHA HiSparse head-wise union tokens: layer=%d "
-                    "req_pool_idx=%d kv_head=%d token_ids=%s",
-                    layer_id,
-                    req_idx,
-                    kv_head_idx,
-                    selected_tokens.tolist(),
-                )
-                if torch.any(selected_tokens < 0) or torch.any(
-                    selected_tokens >= seq_lens[batch_idx]
-                ):
-                    raise RuntimeError(
-                        "SparseFlashInfer Top-K contains invalid positions."
-                    )
                 head_selected_count = selected_tokens.numel()
+                if head_selected_count > 0:
+                    headwise_tokens[
+                        batch_idx, kv_head_idx, :head_selected_count
+                    ] = selected_tokens.to(torch.int32)
 
                 host_locs = coordinator.req_to_host_pool[
                     req_idx, selected_tokens
-                ].to(dtype=torch.long, device="cpu")
-                device_locs = fixed_device_locs[
-                    batch_idx, kv_head_idx, :head_selected_count
-                ].to(torch.long)
+                ]
                 host_mask = host_locs >= 0
-                host_count = int(host_mask.sum().item())
-                device_copy_count = head_selected_count - host_count
-                logger.error(
-                    "MHA HiSparse head-wise swap-in: layer=%d req_pool_idx=%d "
-                    "kv_head=%d selected=%d host_to_device=%d "
-                    "device_to_device=%d optimal=%s",
-                    layer_id,
-                    req_idx,
-                    kv_head_idx,
-                    head_selected_count,
-                    host_count,
-                    device_copy_count,
-                    self.headwise_packed_optimal,
-                )
-
-                if torch.any(host_mask):
-                    host_dst_locs = device_locs[host_mask.to(device_locs.device)]
-                    valid_host_locs = host_locs[host_mask]
-                    host_token_ids = selected_tokens[
-                        host_mask.to(selected_tokens.device)
-                    ]
-                    logger.error(
-                        "MHA HiSparse head-wise H2D mapping: layer=%d "
-                        "req_pool_idx=%d kv_head=%d token_ids=%s "
-                        "host_slot_ids=%s device_slot_ids=%s",
-                        layer_id,
-                        req_idx,
-                        kv_head_idx,
-                        host_token_ids.tolist(),
-                        valid_host_locs.tolist(),
-                        host_dst_locs.tolist(),
-                    )
-                    selected_k = host_k[valid_host_locs, kv_head_idx].to(
-                        device_k.device, non_blocking=True
-                    )
-                    selected_v = host_v[valid_host_locs, kv_head_idx].to(
-                        device_v.device, non_blocking=True
-                    )
-                    device_k[:, kv_head_idx].index_copy_(
-                        0, host_dst_locs, selected_k
-                    )
-                    device_v[:, kv_head_idx].index_copy_(
-                        0, host_dst_locs, selected_v
-                    )
-
                 missing_positions = torch.nonzero(
                     ~host_mask, as_tuple=False
                 ).flatten()
-                for selected_idx in missing_positions.tolist():
-                    token_pos = int(selected_tokens[selected_idx].item())
-                    if token_pos != int(seq_lens[batch_idx].item()) - 1:
-                        raise NotImplementedError(
-                            "Selected historical KV is not available in the host pool."
-                        )
-                    logical_loc = coordinator.req_to_token_pool.req_to_token[
-                        req_idx, token_pos
-                    ]
-                    source_loc = int(
-                        coordinator.mem_pool_device.translate_loc_from_full_to_hisparse_device(
-                            logical_loc
-                        ).item()
+                if missing_positions.numel() > 0:
+                    missing_tokens = selected_tokens[missing_positions].tolist()
+                    raise RuntimeError(
+                        "Selected Top-K KV is not available in the host pool: "
+                        f"layer={layer_id} req_pool_idx={req_idx} "
+                        f"kv_head={kv_head_idx} token_ids={missing_tokens}"
                     )
-                    destination_loc = int(device_locs[selected_idx].item())
-                    if source_loc != destination_loc:
-                        device_k[destination_loc, kv_head_idx].copy_(
-                            device_k[source_loc, kv_head_idx]
-                        )
-                        device_v[destination_loc, kv_head_idx].copy_(
-                            device_v[source_loc, kv_head_idx]
-                        )
+
+        return headwise_tokens
 
     def _get_wrapper_idx(self, layer: RadixAttention):
         if self.num_wrappers == 1:
@@ -1453,7 +1687,7 @@ class SparseFlashInferIndicesUpdaterDecode:
             if use_packed_slots:
                 base_device_locs = coordinator.req_to_device_buffer[
                     req_pool_indices, : coordinator.top_k
-                ].to(torch.int32)
+                ]
                 fixed_device_locs = base_device_locs.unsqueeze(1).expand(
                     -1, self.num_kv_heads, -1
                 )
@@ -1515,29 +1749,36 @@ class SparseFlashInferIndicesUpdaterDecode:
                     )
                 else:
                     request_kv_indices = torch.cat([sink_locs, history_locs])
-                logger.error(
-                    "MHA HiSparse FlashInfer KV indices: req_pool_idx=%d "
-                    "sink_slot_ids=%s history_slot_ids=%s "
-                    "recent_slot_ids=%s kv_indices=%s",
-                    int(req_pool_indices[batch_idx].item()),
-                    sink_locs.tolist(),
-                    history_locs.tolist(),
-                    (
-                        recent_device_locs.tolist()
-                        if seq_len > prefill_len
-                        else []
-                    ),
-                    request_kv_indices.tolist(),
-                )
+                # logger.error(
+                #     "MHA HiSparse FlashInfer KV indices: req_pool_idx=%d "
+                #     "sink_slot_ids=%s history_slot_ids=%s "
+                #     "recent_slot_ids=%s kv_indices=%s",
+                #     int(req_pool_indices[batch_idx].item()),
+                #     sink_locs.tolist(),
+                #     history_locs.tolist(),
+                #     (
+                #         recent_device_locs.tolist()
+                #         if seq_len > prefill_len
+                #         else []
+                #     ),
+                #     request_kv_indices.tolist(),
+                # )
                 per_request_kv_indices.append(request_kv_indices)
 
             kv_indices = torch.cat(per_request_kv_indices).to(torch.int32)
-            logger.error(
-                "MHA HiSparse FlashInfer flattened KV indices: kv_indptr=%s "
-                "kv_indices=%s",
-                kv_indptr.tolist(),
-                kv_indices.tolist(),
+            self._check_flashinfer_kv_indices(
+                kv_indptr=kv_indptr,
+                kv_indices=kv_indices,
+                bs=bs,
+                req_pool_indices=req_pool_indices,
+                context="mha_hisparse_decode",
             )
+            # logger.error(
+            #     "MHA HiSparse FlashInfer flattened KV indices: kv_indptr=%s "
+            #     "kv_indices=%s",
+            #     kv_indptr.tolist(),
+            #     kv_indices.tolist(),
+            # )
             seq_lens_cpu = attention_lens.cpu()
         else:
             kv_indptr, kv_indices = spec_info.kv_indptr, spec_info.kv_indices
@@ -1549,6 +1790,13 @@ class SparseFlashInferIndicesUpdaterDecode:
                 self.token_to_kv_pool_allocator.translate_loc_from_full_to_swa(
                     kv_indices[:kv_last_index]
                 )
+            )
+            self._check_flashinfer_kv_indices(
+                kv_indptr=kv_indptr,
+                kv_indices=kv_indices,
+                bs=bs,
+                req_pool_indices=req_pool_indices,
+                context="sliding_window_decode",
             )
 
         global global_override_indptr_cpu
@@ -1564,6 +1812,37 @@ class SparseFlashInferIndicesUpdaterDecode:
         wrapper_uses_fast_decode_plan = (
             hasattr(wrapper.begin_forward, "func")
             and wrapper.begin_forward.func == fast_decode_plan
+        )
+        kv_last_index = int(kv_indptr[bs].item())
+        valid_kv_indices = kv_indices[:kv_last_index]
+        if valid_kv_indices.numel() > 0:
+            diffs = valid_kv_indices[1:] - valid_kv_indices[:-1]
+            values_are_contiguous = bool(
+                valid_kv_indices.numel() <= 1 or torch.all(diffs == 1).item()
+            )
+            logger.error(
+                "MHA HiSparse FlashInfer metadata: bs=%d kv_entries=%d "
+                "kv_values_contiguous=%s tensor_contiguous=%s min=%d max=%d "
+                "head=%s tail=%s kv_indptr=%s fast_decode_plan=%s "
+                "fixed_split_size=%s disable_split_kv=%s",
+                bs,
+                kv_last_index,
+                values_are_contiguous,
+                kv_indices.is_contiguous(),
+                int(valid_kv_indices.min().item()),
+                int(valid_kv_indices.max().item()),
+                valid_kv_indices[:16].detach().cpu().tolist(),
+                valid_kv_indices[-16:].detach().cpu().tolist(),
+                kv_indptr[: bs + 1].detach().cpu().tolist(),
+                wrapper_uses_fast_decode_plan,
+                fixed_split_size,
+                disable_split_kv if disable_split_kv is not None else False,
+            )
+
+        self.attn_backend.last_decode_kv_indptr = kv_indptr[: bs + 1].detach().clone()
+        self.attn_backend.last_decode_kv_indices = kv_indices[:kv_last_index].detach().clone()
+        self.attn_backend.last_decode_kv_last_page_len = (
+            self.kv_last_page_len[:bs].detach().clone()
         )
 
         if wrapper_uses_fast_decode_plan:
@@ -1606,6 +1885,80 @@ class SparseFlashInferIndicesUpdaterDecode:
 
         if locally_override:
             global_override_indptr_cpu = None
+
+    def _check_flashinfer_kv_indices(
+        self,
+        *,
+        kv_indptr: torch.Tensor,
+        kv_indices: torch.Tensor,
+        bs: int,
+        req_pool_indices: torch.Tensor,
+        context: str,
+    ) -> None:
+        if bs <= 0:
+            return
+
+        kv_indptr_cpu = kv_indptr[: bs + 1].detach().cpu()
+        if int(kv_indptr_cpu[0].item()) != 0:
+            raise RuntimeError(
+                f"Invalid FlashInfer kv_indptr in {context}: "
+                f"kv_indptr[0]={int(kv_indptr_cpu[0].item())}"
+            )
+        if torch.any(kv_indptr_cpu[1:] < kv_indptr_cpu[:-1]):
+            raise RuntimeError(
+                f"Invalid FlashInfer kv_indptr in {context}: "
+                f"kv_indptr must be non-decreasing, got {kv_indptr_cpu.tolist()}"
+            )
+
+        kv_last_index = int(kv_indptr_cpu[-1].item())
+        if kv_last_index != int(kv_indices.numel()):
+            raise RuntimeError(
+                f"Invalid FlashInfer KV table in {context}: "
+                f"kv_indptr[-1]={kv_last_index}, kv_indices.numel()={kv_indices.numel()}, "
+                f"kv_indptr={kv_indptr_cpu.tolist()}"
+            )
+
+        valid_kv_indices = kv_indices[:kv_last_index]
+        if valid_kv_indices.numel() == 0:
+            return
+
+        kvcache = self.token_to_kv_pool_allocator.get_kvcache()
+        kv_pool_size = int(kvcache.size)
+        invalid_mask = (valid_kv_indices <= 0) | (valid_kv_indices >= kv_pool_size)
+        if not torch.any(invalid_mask):
+            logger.error(
+                "FlashInfer KV check passed: context=%s bs=%d "
+                "kv_entries=%d kv_pool_size=%d min=%d max=%d kv_indptr=%s",
+                context,
+                bs,
+                kv_last_index,
+                kv_pool_size,
+                int(valid_kv_indices.min().item()),
+                int(valid_kv_indices.max().item()),
+                kv_indptr_cpu.tolist(),
+            )
+            return
+
+        invalid_pos = torch.nonzero(invalid_mask, as_tuple=False).flatten()
+        sample_pos = invalid_pos[:16]
+        sample_values = valid_kv_indices[sample_pos].detach().cpu().tolist()
+        sample_pos_cpu = sample_pos.detach().cpu()
+        sample_reqs = []
+        for pos in sample_pos_cpu.tolist():
+            req_offset = int(torch.searchsorted(kv_indptr_cpu, pos, right=True).item()) - 1
+            req_offset = max(0, min(req_offset, bs - 1))
+            sample_reqs.append(int(req_pool_indices[req_offset].item()))
+
+        raise RuntimeError(
+            f"Invalid FlashInfer kv_indices in {context}: "
+            f"kv_pool_size={kv_pool_size}, invalid_count={int(invalid_mask.sum().item())}, "
+            f"min={int(valid_kv_indices.min().item())}, "
+            f"max={int(valid_kv_indices.max().item())}, "
+            f"sample_positions={sample_pos_cpu.tolist()}, "
+            f"sample_values={sample_values}, "
+            f"sample_req_pool_indices={sample_reqs}, "
+            f"kv_indptr={kv_indptr_cpu.tolist()}"
+        )
 
 
 class SparseFlashInferIndicesUpdaterPrefill:

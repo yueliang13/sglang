@@ -100,6 +100,7 @@ class SchedulerOutputProcessorMixin:
                 req.time_stats.set_quick_finish_time()
                 if self.enable_hisparse:
                     self.hisparse_coordinator.request_finished(req)
+                    self.tp_worker.request_finished_sparse_algorithm(req.req_pool_idx)
                 release_kv_cache(req, self.tree_cache)
 
         # Note: Logprobs should be handled on the prefill engine.
@@ -654,6 +655,7 @@ class SchedulerOutputProcessorMixin:
             else:
                 if self.enable_hisparse:
                     self.hisparse_coordinator.request_finished(req)
+                    self.tp_worker.request_finished_sparse_algorithm(req.req_pool_idx)
                 release_kv_cache(req, self.tree_cache)
 
             req.time_stats.set_completion_time()
