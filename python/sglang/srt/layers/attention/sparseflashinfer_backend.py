@@ -343,6 +343,13 @@ class SparseFlashInferAttnBackend(AttentionBackend):
         )
         self.quest_score_buffer: Optional[torch.Tensor] = None
         self.quest_token_buffer: Optional[torch.Tensor] = None
+        # Persistent int32 length buffers + their current sliced views. The
+        # seq_lens/sparse_lens int32 conversion is hoisted here (once per decode
+        # step) instead of being repeated on every per-layer fused top-k call.
+        self._sparse_prefill_lens_i32_buf: Optional[torch.Tensor] = None
+        self._sparse_decode_lens_i32_buf: Optional[torch.Tensor] = None
+        self.sparse_prefill_lens_i32: Optional[torch.Tensor] = None
+        self.sparse_decode_lens_i32: Optional[torch.Tensor] = None
         if (
             self.sparse_algorithm_runtime.enabled
             and self.sparse_algorithm_runtime.config.algorithm == "quest_headwise"
@@ -369,6 +376,12 @@ class SparseFlashInferAttnBackend(AttentionBackend):
                 (max_bs, max_q_heads, token_k),
                 dtype=torch.int32,
                 device=model_runner.device,
+            )
+            self._sparse_prefill_lens_i32_buf = torch.empty(
+                (max_bs,), dtype=torch.int32, device=model_runner.device
+            )
+            self._sparse_decode_lens_i32_buf = torch.empty(
+                (max_bs,), dtype=torch.int32, device=model_runner.device
             )
 
         self.decode_cuda_graph_metadata = {}
@@ -1196,13 +1209,6 @@ class SparseFlashInferAttnBackend(AttentionBackend):
 
         req_pool_indices = forward_batch.req_pool_indices
         q_view = q.view(-1, layer.tp_q_head_num, layer.head_dim)
-        candidate_page_lens = algorithm.cached_candidate_page_lens[req_pool_indices]
-        candidate_start_pages = algorithm.cached_candidate_start_pages[
-            req_pool_indices
-        ]
-        batch_metadata = algorithm.cached_quest_metadata_data[layer.layer_id][
-            req_pool_indices
-        ]
 
         page_size = runtime.config.page_size
         topk_pages = algorithm.topk_pages
@@ -1212,16 +1218,37 @@ class SparseFlashInferAttnBackend(AttentionBackend):
             :batch_size, :q_head_num, :token_k
         ]
 
-        # Single fused kernel: head-wise score + top-k page selection + masked
-        # page->token expansion. Replaces estimate_attn_score_fixed + torch.topk +
-        # headwise_pages_to_tokens on the supported path (no legacy fallback).
+        # The int32 seq_lens/sparse_lens are hoisted to once-per-decode-step
+        # persistent views built alongside sparse_decode_lens. Fail fast (no host
+        # sync) if they are missing or sized for a different batch, so a stale/
+        # unbuilt view can never be silently consumed by the kernel.
+        seq_lens_i32 = self.sparse_prefill_lens_i32
+        sparse_lens_i32 = self.sparse_decode_lens_i32
+        if (
+            seq_lens_i32 is None
+            or sparse_lens_i32 is None
+            or seq_lens_i32.shape[0] != batch_size
+            or sparse_lens_i32.shape[0] != batch_size
+        ):
+            raise RuntimeError(
+                "Hoisted int32 sparse length views are not built for this decode "
+                f"step (batch_size={batch_size}); sparse decode metadata must be "
+                "prepared each step before the fused Quest top-k call."
+            )
+
+        # Single fused kernel over the FULL per-layer caches: the kernel resolves
+        # req = req_pool_indices[b] internally, so no per-layer metadata gather, no
+        # per-layer candidate gather, and no per-layer int32 cast happen here.
+        # seq_lens/sparse_lens were converted to int32 once per decode step into
+        # self.sparse_prefill_lens_i32 / self.sparse_decode_lens_i32.
         quest_kernels.quest_headwise_select_tokens(
             q_view,
-            batch_metadata,
-            candidate_page_lens.to(torch.int32).contiguous(),
-            candidate_start_pages.to(torch.int32).contiguous(),
-            seq_lens.to(torch.int32).contiguous(),
-            sparse_lens.to(torch.int32).contiguous(),
+            algorithm.cached_quest_metadata_data[layer.layer_id],
+            algorithm.cached_candidate_page_lens,
+            algorithm.cached_candidate_start_pages,
+            req_pool_indices,
+            seq_lens_i32,
+            sparse_lens_i32,
             top_k_result,
             page_size,
             topk_pages,
@@ -1698,6 +1725,16 @@ class SparseFlashInferIndicesUpdaterDecode:
             self.attn_backend.sparse_prefill_lens = prefill_lens
             self.attn_backend.sparse_sink_lens = sink_lens
             self.attn_backend.sparse_fixed_device_locs = fixed_device_locs
+
+            # Convert seq_lens/sparse_lens to int32 once per decode step into
+            # persistent buffers, so the per-layer fused top-k call reuses them
+            # instead of casting every layer.
+            ab = self.attn_backend
+            if getattr(ab, "_sparse_decode_lens_i32_buf", None) is not None:
+                ab.sparse_prefill_lens_i32 = ab._sparse_prefill_lens_i32_buf[:bs]
+                ab.sparse_prefill_lens_i32.copy_(prefill_lens)
+                ab.sparse_decode_lens_i32 = ab._sparse_decode_lens_i32_buf[:bs]
+                ab.sparse_decode_lens_i32.copy_(sparse_lens)
 
             per_request_kv_indices = []
             for batch_idx in range(bs):

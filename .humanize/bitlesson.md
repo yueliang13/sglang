@@ -39,3 +39,13 @@ Solution: Map each score to a monotonic uint32 sort key (`b = float_as_uint(f); 
 Constraints: Page scores must contain no NaN (they don't: q,k are finite bf16/fp16). Selection buffer sized `topk_pages`.
 Validation Evidence: test_equivalence_genuine_topk (P up to 1024, topk up to 256, bf16/fp16); tie-tolerant set-equality vs live torch.topk reference.
 Source Rounds: 0
+
+## Lesson: hoisted-per-step-int32-length-lifecycle
+Lesson ID: BL-20260704-hoisted-length-lifecycle
+Scope: python/sglang/srt/layers/attention/sparseflashinfer_backend.py
+Problem Description: When per-layer `.to(int32)` casts are hoisted to once-per-decode-step persistent buffers to save launches, the hoisted buffer can be silently STALE if it is refreshed in a narrower code path than the one that consumes it. Here the int32 length views are refreshed only in the `spec_info is None` decode-metadata branch (alongside `sparse_decode_lens`), but `forward_decode` calls the fused top-k path unconditionally, so a `spec_info is not None` decode at the same batch size could reuse a prior step's lengths.
+Root Cause: The hoisted derived state (int32 views) must share the EXACT lifecycle of the source state it is derived from; consuming it on a path where the source is not refreshed reuses stale values. Different-batch-size cases are caught by the op's `size(0) == B` guard, but same-batch-size stale reuse is silent.
+Solution: Refresh the int32 views at the exact site where `sparse_decode_lens`/`sparse_prefill_lens` are set (identical cadence), and add a cheap host-only guard in the consumer that raises if the views are `None` or their `shape[0] != batch_size` — converting silent-stale/unbuilt into a clear error without a device sync. Full support for the unrefreshed (spec_info) path is a pre-existing assumption shared with `sparse_decode_lens`, not introduced here.
+Constraints: The guard cannot catch same-batch-size staleness on a path that never refreshes the source; that path is unsupported by the surrounding HiSparse decode today.
+Validation Evidence: backend syntax check; Codex review flagged the lifecycle risk and the guard addresses None/size cases; CUDA-graph capture test replays correctly with in-place input updates.
+Source Rounds: 0 (wrap loop)
