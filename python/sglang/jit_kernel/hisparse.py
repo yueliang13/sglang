@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 import functools
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Optional
 
 import torch
 
@@ -248,6 +248,119 @@ def load_headwise_cache_to_device_buffer_mha(
         req_pool_indices,
         seq_lens,
         num_real_reqs,
+        item_size_bytes,
+    )
+
+
+@functools.cache
+def _jit_residency_swap_in_module(
+    item_size_bytes: int,
+    block_size: int,
+    num_top_k: int,
+    hash_size: int,
+    enable_stats: bool,
+) -> Module:
+    template_args = make_cpp_args(block_size, num_top_k, hash_size, enable_stats)
+    cache_args = make_cpp_args(
+        item_size_bytes, block_size, num_top_k, hash_size, enable_stats
+    )
+    return load_jit(
+        "residency_swap_in",
+        *cache_args,
+        cuda_files=["hisparse.cuh"],
+        cuda_wrappers=[
+            ("residency_swap_in", f"residency_swap_in<{template_args}>"),
+        ],
+    )
+
+
+def residency_swap_in_mha(
+    new_tokens: torch.Tensor,
+    resident_tokens: torch.Tensor,
+    host_cache_locs: torch.Tensor,
+    fixed_device_locs: torch.Tensor,
+    host_cache_k: torch.Tensor,
+    host_cache_v: torch.Tensor,
+    device_buffer_k: torch.Tensor,
+    device_buffer_v: torch.Tensor,
+    req_pool_indices: torch.Tensor,
+    seq_lens: torch.Tensor,
+    sparse_lens: torch.Tensor,
+    item_size_bytes: int,
+    num_top_k: int,
+    counters: Optional[torch.Tensor] = None,
+    block_size: int = 256,
+    num_real_reqs: Optional[torch.Tensor] = None,
+) -> None:
+    """Residency-aware head-wise MHA swap-in.
+
+    For each ``(batch, kv_head)`` this computes a set diff of the new selected
+    tokens ``new_tokens[b, kv_head, :active_len]`` (``active_len = sparse_lens[b]``)
+    against the currently resident tokens ``resident_tokens[req_idx, kv_head, :]``
+    (``req_idx = req_pool_indices[b]``), skips the H2D copy for tokens already
+    resident, loads missing tokens into evicted/empty slots, and updates
+    ``resident_tokens`` in place after the K/V bytes are written.
+
+    ``resident_tokens`` must be the per-layer slice ``[max_req, kv_head, slot]`` of
+    the coordinator tracking tensor. When ``counters`` is ``None`` the no-stats
+    kernel variant runs (no counter writes/atomics); otherwise ``counters`` is an
+    ``int64[4]`` tensor accumulating ``[hit, miss, skipped_copy, loaded_copy]``.
+    """
+    if fixed_device_locs.dtype != torch.int64:
+        raise ValueError(
+            "fixed_device_locs must be torch.int64 because the CUDA kernel "
+            f"reads it as int64_t*, got {fixed_device_locs.dtype}"
+        )
+    if resident_tokens.dtype != torch.int32:
+        raise ValueError(
+            f"resident_tokens must be torch.int32, got {resident_tokens.dtype}"
+        )
+    if new_tokens.dtype != torch.int32:
+        raise ValueError(f"new_tokens must be torch.int32, got {new_tokens.dtype}")
+
+    hash_size = 1
+    while hash_size < num_top_k * 2:
+        hash_size *= 2
+
+    enable_stats = counters is not None
+    if enable_stats and counters.numel() < 4:
+        raise ValueError("counters must have at least 4 elements [hit,miss,skip,load]")
+
+    module = _jit_residency_swap_in_module(
+        item_size_bytes,
+        block_size,
+        num_top_k,
+        hash_size,
+        enable_stats,
+    )
+
+    if num_real_reqs is None:
+        num_real_reqs = torch.tensor(
+            [new_tokens.size(0)], dtype=torch.int32, device=new_tokens.device
+        )
+
+    # 0-dim placeholder makes ndim()==0 -> nullptr on the C++ side for the
+    # no-stats variant, so the production path performs no counter writes.
+    counters_arg = (
+        counters
+        if enable_stats
+        else torch.empty((), dtype=torch.int64, device=new_tokens.device)
+    )
+
+    module.residency_swap_in(
+        new_tokens,
+        resident_tokens,
+        host_cache_locs,
+        fixed_device_locs,
+        host_cache_k,
+        host_cache_v,
+        device_buffer_k,
+        device_buffer_v,
+        req_pool_indices,
+        seq_lens,
+        sparse_lens,
+        num_real_reqs,
+        counters_arg,
         item_size_bytes,
     )
 

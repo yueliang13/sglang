@@ -667,6 +667,333 @@ void load_headwise_cache_to_device_buffer(
   }
 }
 
+// Residency-aware head-wise swap-in.
+//
+// One block handles one (batch, kv_head). Over the attended active window
+// [0:active_len) (active_len = sparse_lens[bid], never recomputed here) it does a
+// per-(request, kv_head) set diff against the currently resident token positions:
+//   - a new selected token already resident in any slot is a "hit": its H2D copy
+//     is skipped and its slot is kept;
+//   - remaining resident slots (including empty ones) are evictable;
+//   - each still-missing new token is assigned to an evictable slot in ascending
+//     order (deterministic; a kept slot is never chosen), then its K/V is copied.
+// The resident tracking for a loaded slot is written only AFTER its K/V bytes are
+// stored (a __threadfence separates the two), so a slot never appears resident
+// over partially written data. The final resident set over [0:active_len) equals
+// the new selected set (order-independent), which is what attention consumes.
+//
+// Resident/new token sets are unique per (request, kv_head) (the upstream dedup
+// union guarantees it), so hit matching is one-to-one. Ownership is keyed by
+// req_idx = req_pool_indices[bid], never by batch position.
+template <
+    int BLOCK_SIZE,
+    int NUM_TOP_K,
+    int HASH_SIZE,
+    bool ENABLE_STATS,
+    typename SeqLensT,
+    typename SparseLensT,
+    typename ReqPoolIndicesT>
+__global__ void residency_swap_in_kernel(
+    const int32_t* __restrict__ new_tokens,          // [B, KVH, K]
+    int32_t* __restrict__ resident_tokens,           // [max_req, KVH, K] (layer slice, in/out)
+    const int64_t* __restrict__ host_cache_locs,     // [max_req, host_stride]
+    const int64_t* __restrict__ fixed_device_locs,   // [B, KVH, K]
+    const void* __restrict__ host_cache_k,
+    const void* __restrict__ host_cache_v,
+    void* __restrict__ device_buffer_k,
+    void* __restrict__ device_buffer_v,
+    const ReqPoolIndicesT* __restrict__ req_pool_indices,  // [B]
+    const SeqLensT* __restrict__ seq_lens,           // [B]
+    const SparseLensT* __restrict__ sparse_lens,     // [B] (active_len)
+    const int32_t* __restrict__ num_real_reqs,
+    int64_t* __restrict__ counters,                  // [4] or nullptr (no-stats)
+    int64_t new_tokens_stride_0,
+    int64_t new_tokens_stride_1,
+    int64_t resident_stride_0,
+    int64_t resident_stride_1,
+    int64_t fixed_locs_stride_0,
+    int64_t fixed_locs_stride_1,
+    int64_t host_cache_locs_stride_0,
+    int64_t host_k_stride_0,
+    int64_t host_k_stride_1,
+    int64_t host_v_stride_0,
+    int64_t host_v_stride_1,
+    int64_t device_k_stride_0,
+    int64_t device_k_stride_1,
+    int64_t device_v_stride_0,
+    int64_t device_v_stride_1,
+    int64_t dtype_size_bytes,
+    int64_t item_size_bytes) {
+  const int bid = blockIdx.x;
+  const int kv_head = blockIdx.y;
+  if (bid >= num_real_reqs[0]) return;
+
+  const int tid = threadIdx.x;
+  const int lane_id = tid % WARP_SIZE;
+  const int warp_id = tid / WARP_SIZE;
+  constexpr int NUM_WARPS = BLOCK_SIZE / WARP_SIZE;
+
+  extern __shared__ int32_t smem[];
+  int32_t* s_new = smem;                 // [NUM_TOP_K] new selected tokens
+  int32_t* s_res = s_new + NUM_TOP_K;     // [NUM_TOP_K] resident tokens per slot
+  int32_t* s_kept = s_res + NUM_TOP_K;    // [NUM_TOP_K] 1 if resident slot is kept
+  int32_t* s_hit = s_kept + NUM_TOP_K;    // [NUM_TOP_K] 1 if new token is resident
+  int32_t* s_miss = s_hit + NUM_TOP_K;    // [NUM_TOP_K] compacted missing new-token indices
+  int32_t* s_evict = s_miss + NUM_TOP_K;  // [NUM_TOP_K] compacted evictable slot indices
+  int32_t* hkeys = s_evict + NUM_TOP_K;   // [HASH_SIZE]
+  int32_t* hvals = hkeys + HASH_SIZE;     // [HASH_SIZE] resident slot for the key
+  int32_t* s_ctr = hvals + HASH_SIZE;     // [1] number of misses
+
+  const int64_t req_idx = req_pool_indices[bid];
+  const int64_t seq_len = seq_lens[bid];
+  int active_len = static_cast<int>(sparse_lens[bid]);
+  if (active_len > NUM_TOP_K) active_len = NUM_TOP_K;
+
+  for (int i = tid; i < HASH_SIZE; i += BLOCK_SIZE) {
+    hkeys[i] = HASH_EMPTY;
+    hvals[i] = -1;
+  }
+  for (int i = tid; i < active_len; i += BLOCK_SIZE) {
+    s_kept[i] = 0;
+    s_hit[i] = 0;
+    s_new[i] =
+        new_tokens[bid * new_tokens_stride_0 + kv_head * new_tokens_stride_1 + i];
+    s_res[i] = resident_tokens[req_idx * resident_stride_0 +
+                               kv_head * resident_stride_1 + i];
+  }
+  if (tid == 0) s_ctr[0] = 0;
+  __syncthreads();
+
+  // Build a hash set of resident tokens: key = token, value = its slot index.
+  for (int s = tid; s < active_len; s += BLOCK_SIZE) {
+    const int32_t tok = s_res[s];
+    if (tok < 0) continue;
+    int slot = hash_slot(tok, HASH_SIZE);
+    for (int probe = 0; probe < HASH_SIZE; ++probe) {
+      const int32_t old = atomicCAS(hkeys + slot, HASH_EMPTY, tok);
+      if (old == HASH_EMPTY) {
+        hvals[slot] = s;
+        break;
+      }
+      if (old == tok) break;  // unique tokens -> should not repeat
+      slot = (slot + 1 == HASH_SIZE) ? 0 : slot + 1;
+    }
+  }
+  __syncthreads();
+
+  // Probe each new token; a hit keeps its resident slot, a miss is recorded.
+  for (int j = tid; j < active_len; j += BLOCK_SIZE) {
+    const int32_t tok = s_new[j];
+    if (tok < 0) continue;
+    int slot = hash_slot(tok, HASH_SIZE);
+    bool hit = false;
+    for (int probe = 0; probe < HASH_SIZE; ++probe) {
+      const int32_t k = hkeys[slot];
+      if (k == HASH_EMPTY) break;
+      if (k == tok) {
+        s_kept[hvals[slot]] = 1;
+        hit = true;
+        break;
+      }
+      slot = (slot + 1 == HASH_SIZE) ? 0 : slot + 1;
+    }
+    s_hit[j] = hit ? 1 : 0;
+  }
+  __syncthreads();
+
+  // Deterministic ascending compaction of missing new tokens and evictable slots.
+  // |misses| == |evictable slots| == active_len - hits. Kept slots are excluded,
+  // so a still-needed resident slot is never chosen for a miss.
+  if (tid == 0) {
+    int mc = 0;
+    for (int j = 0; j < active_len; ++j) {
+      if (s_new[j] >= 0 && s_hit[j] == 0) s_miss[mc++] = j;
+    }
+    int ec = 0;
+    for (int s = 0; s < active_len; ++s) {
+      if (s_kept[s] == 0) s_evict[ec++] = s;
+    }
+    s_ctr[0] = mc;  // ec == mc by construction; use mc as the pair count
+  }
+  __syncthreads();
+
+  const int num_miss = s_ctr[0];
+
+  // Reuse s_hit[0:num_miss] as a per-miss "was the K/V actually written?" flag.
+  // A miss whose copy is skipped (invalid token/host/device loc, which the caller
+  // already guards against upstream) must NOT be marked resident over unwritten
+  // data, so its slot is set empty (-1) instead.
+  for (int i = tid; i < num_miss; i += BLOCK_SIZE) s_hit[i] = 0;
+  __syncthreads();
+
+  // Masked copy: one warp per (miss token -> evict slot) pair.
+  for (int i = warp_id; i < num_miss; i += NUM_WARPS) {
+    const int j = s_miss[i];
+    const int s = s_evict[i];
+    const int32_t tok = s_new[j];
+    if (tok < 0 || tok >= seq_len) continue;
+    const int64_t host_loc = host_cache_locs[req_idx * host_cache_locs_stride_0 + tok];
+    if (host_loc < 0) continue;
+    const int64_t device_loc =
+        fixed_device_locs[bid * fixed_locs_stride_0 + kv_head * fixed_locs_stride_1 + s];
+    if (device_loc < 0) continue;
+
+    const auto src_k = static_cast<const char*>(host_cache_k) +
+                       (host_loc * host_k_stride_0 + kv_head * host_k_stride_1) * dtype_size_bytes;
+    auto dst_k = static_cast<char*>(device_buffer_k) +
+                 (device_loc * device_k_stride_0 + kv_head * device_k_stride_1) * dtype_size_bytes;
+    transfer_item_warp(lane_id, src_k, dst_k, item_size_bytes);
+
+    if (host_cache_v != nullptr && device_buffer_v != nullptr) {
+      const auto src_v = static_cast<const char*>(host_cache_v) +
+                         (host_loc * host_v_stride_0 + kv_head * host_v_stride_1) * dtype_size_bytes;
+      auto dst_v = static_cast<char*>(device_buffer_v) +
+                   (device_loc * device_v_stride_0 + kv_head * device_v_stride_1) * dtype_size_bytes;
+      transfer_item_warp(lane_id, src_v, dst_v, item_size_bytes);
+    }
+    if (lane_id == 0) s_hit[i] = 1;  // this slot's K/V is now written
+  }
+
+  // Ensure all K/V bytes are globally visible before any slot is marked resident.
+  __threadfence();
+  __syncthreads();
+
+  // Tracking update: a loaded slot becomes resident only now (after its K/V
+  // write). A miss whose copy was skipped is left empty so it is never reported
+  // resident over data that was not written.
+  for (int i = tid; i < num_miss; i += BLOCK_SIZE) {
+    const int s = s_evict[i];
+    resident_tokens[req_idx * resident_stride_0 + kv_head * resident_stride_1 + s] =
+        (s_hit[i] != 0) ? s_new[s_miss[i]] : -1;
+  }
+
+  if (ENABLE_STATS && tid == 0 && counters != nullptr) {
+    const int hits = active_len - num_miss;
+    atomicAdd(reinterpret_cast<unsigned long long*>(counters + 0),
+              static_cast<unsigned long long>(hits));       // hit
+    atomicAdd(reinterpret_cast<unsigned long long*>(counters + 1),
+              static_cast<unsigned long long>(num_miss));   // miss
+    atomicAdd(reinterpret_cast<unsigned long long*>(counters + 2),
+              static_cast<unsigned long long>(hits));       // skipped-copy
+    atomicAdd(reinterpret_cast<unsigned long long*>(counters + 3),
+              static_cast<unsigned long long>(num_miss));   // loaded-copy
+  }
+}
+
+template <int BLOCK_SIZE, int NUM_TOP_K, int HASH_SIZE, bool ENABLE_STATS>
+void residency_swap_in(
+    tvm::ffi::TensorView new_tokens,
+    tvm::ffi::TensorView resident_tokens,
+    tvm::ffi::TensorView host_cache_locs,
+    tvm::ffi::TensorView fixed_device_locs,
+    tvm::ffi::TensorView host_cache_k,
+    tvm::ffi::TensorView host_cache_v,
+    tvm::ffi::TensorView device_buffer_k,
+    tvm::ffi::TensorView device_buffer_v,
+    tvm::ffi::TensorView req_pool_indices,
+    tvm::ffi::TensorView seq_lens,
+    tvm::ffi::TensorView sparse_lens,
+    tvm::ffi::TensorView num_real_reqs,
+    tvm::ffi::TensorView counters,
+    int64_t item_size_bytes) {
+  using namespace host;
+
+  // At most NUM_TOP_K unique resident tokens are inserted into the hash table.
+  // Requiring HASH_SIZE >= 2 * NUM_TOP_K keeps the load factor <= 0.5, so an
+  // insert always finds an empty slot within HASH_SIZE probes and a true hit is
+  // never mis-classified as a miss due to a full table.
+  static_assert(
+      HASH_SIZE >= 2 * NUM_TOP_K,
+      "residency hash table must be at least 2x the Top-K capacity");
+
+  const int64_t bs = new_tokens.shape()[0];
+  const int64_t kv_heads = new_tokens.shape()[1];
+  const auto device = LaunchKernel::resolve_device(new_tokens.device());
+  const dim3 grid(bs, kv_heads);
+  const int64_t dtype_size_bytes = host_cache_k.dtype().bits / 8;
+  constexpr size_t smem_bytes =
+      (6 * NUM_TOP_K + 2 * HASH_SIZE + 1) * sizeof(int32_t);
+
+  int64_t* counters_ptr =
+      (ENABLE_STATS && counters.ndim() != 0)
+          ? static_cast<int64_t*>(counters.data_ptr())
+          : nullptr;
+
+  auto launch = [&](auto kernel_fn, const auto* seq_lens_ptr,
+                    const auto* sparse_lens_ptr, const auto* req_pool_indices_ptr) {
+    if constexpr (smem_bytes > 48u * 1024u) {
+      cudaFuncSetAttribute(
+          kernel_fn, cudaFuncAttributeMaxDynamicSharedMemorySize, smem_bytes);
+    }
+    LaunchKernel(grid, BLOCK_SIZE, device, smem_bytes)(
+        kernel_fn,
+        static_cast<const int32_t*>(new_tokens.data_ptr()),
+        static_cast<int32_t*>(resident_tokens.data_ptr()),
+        static_cast<const int64_t*>(host_cache_locs.data_ptr()),
+        static_cast<const int64_t*>(fixed_device_locs.data_ptr()),
+        host_cache_k.data_ptr(),
+        host_cache_v.ndim() == 0 ? (const void*)nullptr : host_cache_v.data_ptr(),
+        device_buffer_k.data_ptr(),
+        device_buffer_v.ndim() == 0 ? (void*)nullptr : device_buffer_v.data_ptr(),
+        req_pool_indices_ptr,
+        seq_lens_ptr,
+        sparse_lens_ptr,
+        static_cast<const int32_t*>(num_real_reqs.data_ptr()),
+        counters_ptr,
+        new_tokens.strides()[0],
+        new_tokens.strides()[1],
+        resident_tokens.strides()[0],
+        resident_tokens.strides()[1],
+        fixed_device_locs.strides()[0],
+        fixed_device_locs.strides()[1],
+        host_cache_locs.strides()[0],
+        host_cache_k.strides()[0],
+        host_cache_k.strides()[1],
+        host_cache_v.ndim() == 0 ? 0 : host_cache_v.strides()[0],
+        host_cache_v.ndim() == 0 ? 0 : host_cache_v.strides()[1],
+        device_buffer_k.strides()[0],
+        device_buffer_k.strides()[1],
+        device_buffer_v.ndim() == 0 ? 0 : device_buffer_v.strides()[0],
+        device_buffer_v.ndim() == 0 ? 0 : device_buffer_v.strides()[1],
+        dtype_size_bytes,
+        item_size_bytes);
+  };
+
+  const auto seq_dtype = seq_lens.dtype();
+  const auto lens_dtype = sparse_lens.dtype();
+  const auto rpi_dtype = req_pool_indices.dtype();
+  const bool seq_is_i64 = (seq_dtype.code == kDLInt && seq_dtype.bits == 64);
+  const bool lens_is_i64 = (lens_dtype.code == kDLInt && lens_dtype.bits == 64);
+  const bool rpi_is_i64 = (rpi_dtype.code == kDLInt && rpi_dtype.bits == 64);
+
+#define RESIDENCY_LAUNCH(SEQT, LENST, RPIT)                                       \
+  launch(                                                                         \
+      residency_swap_in_kernel<BLOCK_SIZE, NUM_TOP_K, HASH_SIZE, ENABLE_STATS,    \
+                               SEQT, LENST, RPIT>,                                \
+      static_cast<const SEQT*>(seq_lens.data_ptr()),                              \
+      static_cast<const LENST*>(sparse_lens.data_ptr()),                          \
+      static_cast<const RPIT*>(req_pool_indices.data_ptr()))
+
+  if (seq_is_i64) {
+    if (lens_is_i64) {
+      if (rpi_is_i64) RESIDENCY_LAUNCH(int64_t, int64_t, int64_t);
+      else RESIDENCY_LAUNCH(int64_t, int64_t, int32_t);
+    } else {
+      if (rpi_is_i64) RESIDENCY_LAUNCH(int64_t, int32_t, int64_t);
+      else RESIDENCY_LAUNCH(int64_t, int32_t, int32_t);
+    }
+  } else {
+    if (lens_is_i64) {
+      if (rpi_is_i64) RESIDENCY_LAUNCH(int32_t, int64_t, int64_t);
+      else RESIDENCY_LAUNCH(int32_t, int64_t, int32_t);
+    } else {
+      if (rpi_is_i64) RESIDENCY_LAUNCH(int32_t, int32_t, int64_t);
+      else RESIDENCY_LAUNCH(int32_t, int32_t, int32_t);
+    }
+  }
+#undef RESIDENCY_LAUNCH
+}
+
 template <int BLOCK_SIZE, int NUM_TOP_K, int Q_PER_KV_GROUP, int HASH_SIZE, typename ReqPoolIndicesT, typename SparseLensT>
 __global__ void prepare_headwise_tokens_kernel(
     const int32_t* __restrict__ top_k_result,

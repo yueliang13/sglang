@@ -40,6 +40,16 @@ Constraints: Page scores must contain no NaN (they don't: q,k are finite bf16/fp
 Validation Evidence: test_equivalence_genuine_topk (P up to 1024, topk up to 256, bf16/fp16); tie-tolerant set-equality vs live torch.topk reference.
 Source Rounds: 0
 
+## Lesson: residency-tracking-must-match-actual-copy
+Lesson ID: BL-20260705-residency-track-after-copy
+Scope: python/sglang/jit_kernel/csrc/hisparse.cuh (residency_swap_in_kernel)
+Problem Description: A residency-aware swap-in kernel that copies missing (token -> slot) pairs in one phase and then unconditionally writes the resident-tracking tensor for every miss in a later phase can mark a slot "resident" over K/V that was never written. The copy loop can early-`continue` on guard failures (`tok >= seq_len`, `host_loc < 0`, `device_loc < 0`), but the tracking phase still records the token for that slot -> a later decode step treats stale/garbage KV as a valid resident hit.
+Root Cause: The tracking update and the copy have independent control flow; a skipped copy does not suppress the corresponding tracking write, breaking the "resident only after K/V written" invariant.
+Solution: Record a per-miss "was actually written" flag in shared memory (reuse a scratch array; lane 0 sets it to 1 only after `transfer_item_warp` succeeds). In the tracking phase write `resident[slot] = written ? token : -1`, so a skipped slot becomes empty and is never reported resident. Keep the `__threadfence(); __syncthreads();` between copy and tracking so the K/V stores are globally visible first.
+Constraints: Valid runtime inputs never trigger the guards (upstream validates host/device locs and `missing_count`), so this is a correctness-hardening fix, not a hot-path behavior change. Set-equality still holds for valid inputs.
+Validation Evidence: test_skipped_copy_not_marked_resident (invalid token >= seq_len leaves slot -1, valid tokens resident); full suite 14 passed; compute-sanitizer memcheck/racecheck 0 errors on the cached build. Codex review issue #4.
+Source Rounds: 0
+
 ## Lesson: hoisted-per-step-int32-length-lifecycle
 Lesson ID: BL-20260704-hoisted-length-lifecycle
 Scope: python/sglang/srt/layers/attention/sparseflashinfer_backend.py

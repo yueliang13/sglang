@@ -24,6 +24,7 @@ except Exception:
 from sglang.jit_kernel.hisparse import (
     load_headwise_cache_to_device_buffer_mha,
     prepare_headwise_tokens_cuda,
+    residency_swap_in_mha,
 )
 from sglang.kernel_api_logging import debug_kernel_api
 from sglang.srt.compilation.piecewise_context_manager import is_in_piecewise_cuda_graph
@@ -1374,20 +1375,60 @@ class SparseFlashInferAttnBackend(AttentionBackend):
                     f"bad_values={bad_values}"
                 )
 
-        load_headwise_cache_to_device_buffer_mha(
-            top_k_tokens=headwise_tokens,
-            host_cache_locs=coordinator.req_to_host_pool,
-            fixed_device_locs=fixed_device_locs,
-            host_cache_k=host_k,
-            host_cache_v=host_v,
-            device_buffer_k=device_k,
-            device_buffer_v=device_v,
-            req_pool_indices=req_pool_indices,
-            seq_lens=seq_lens,
-            item_size_bytes=host_k.shape[-1] * host_k.element_size(),
-            num_top_k=num_top_k,
-            block_size=128,
+        item_size_bytes = host_k.shape[-1] * host_k.element_size()
+        residency_skip_enabled = getattr(
+            coordinator, "residency_skip_enabled", False
         )
+        if residency_skip_enabled:
+            page_size = self.sparse_algorithm_runtime.config.page_size
+            if page_size != 1:
+                # Fail fast: this residency path treats a token position as a page
+                # identity, which only holds at page_size == 1. Do NOT silently
+                # downgrade to the unconditional path when skip is ON, so a
+                # disabled optimization can never be mistaken for an enabled one.
+                raise RuntimeError(
+                    "Residency-aware swap-in requires page_size == 1, got "
+                    f"{page_size}. Disable coordinator.residency_skip_enabled to "
+                    "run the unconditional baseline for larger page sizes."
+                )
+            # Reuse resident Top-K KV across decode steps: skip the H2D copy for
+            # tokens already resident, evict tokens no longer selected, load only
+            # the missing ones. resident_tokens is the per-layer slice indexed by
+            # req_pool_idx; sparse_lens is consumed as the attended window length
+            # (never recomputed here).
+            residency_swap_in_mha(
+                new_tokens=headwise_tokens,
+                resident_tokens=coordinator.req_fixed_topk_resident_token_positions[
+                    layer_id
+                ],
+                host_cache_locs=coordinator.req_to_host_pool,
+                fixed_device_locs=fixed_device_locs,
+                host_cache_k=host_k,
+                host_cache_v=host_v,
+                device_buffer_k=device_k,
+                device_buffer_v=device_v,
+                req_pool_indices=req_pool_indices,
+                seq_lens=seq_lens,
+                sparse_lens=sparse_lens,
+                item_size_bytes=item_size_bytes,
+                num_top_k=num_top_k,
+                counters=getattr(coordinator, "residency_counters", None),
+            )
+        else:
+            load_headwise_cache_to_device_buffer_mha(
+                top_k_tokens=headwise_tokens,
+                host_cache_locs=coordinator.req_to_host_pool,
+                fixed_device_locs=fixed_device_locs,
+                host_cache_k=host_k,
+                host_cache_v=host_v,
+                device_buffer_k=device_k,
+                device_buffer_v=device_v,
+                req_pool_indices=req_pool_indices,
+                seq_lens=seq_lens,
+                item_size_bytes=item_size_bytes,
+                num_top_k=num_top_k,
+                block_size=128,
+            )
         profile_events[2].record()
         profile_events[2].synchronize()
 

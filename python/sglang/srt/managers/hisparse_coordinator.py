@@ -1,7 +1,7 @@
 # to be combined with the sparse coordinator class and sparse algorithm family
 
 import logging
-from typing import List, NamedTuple, Union
+from typing import List, NamedTuple, Optional, Union
 
 import torch
 
@@ -920,9 +920,52 @@ class MHAHiSparseCoordinator(HiSparseCoordinator):
             device=self.device,
         )
 
+        # Residency tracking for the fixed Top-K buffer. For each
+        # (layer, req_pool_idx, kv_head, fixed_slot) this records the
+        # request-local token position currently held in that slot's kv_head
+        # slice, or -1 when the slot is empty. Because this MHA path uses
+        # page_size == 1, the "page start token" is the token position itself.
+        # Ownership is keyed by req_pool_idx (never by batch position) and is
+        # invalidated on request finish/abort and on device-buffer (re)alloc, so
+        # a reused pool slot can never inherit a previous request's residency.
+        self.req_fixed_topk_resident_token_positions = torch.full(
+            (
+                self.mem_pool_device.layer_num,
+                max_num_req_slots,
+                self.mem_pool_device.head_num,
+                self.top_k,
+            ),
+            -1,
+            dtype=torch.int32,
+            device=self.device,
+        )
+        # Runtime toggle (DEC-2): when True, verify-time swap-in reuses already
+        # resident Top-K KV and only copies missing tokens; when False, the
+        # unconditional copy path runs unchanged (the equivalence oracle). When
+        # residency_counters is a device int64[4] tensor the stats kernel variant
+        # accumulates [hit, miss, skipped_copy, loaded_copy]; None selects the
+        # zero-overhead no-stats variant (production default).
+        self.residency_skip_enabled = True
+        self.residency_counters: Optional[torch.Tensor] = None
+
+    def _clear_resident_tracking(self, req_pool_idx: int) -> None:
+        """Invalidate all fixed Top-K residency for a request pool slot.
+
+        Called on request finish/abort and on device-buffer (re)allocation so a
+        reused pool slot starts from clean ownership and no stale token is ever
+        matched as resident.
+        """
+        self.req_fixed_topk_resident_token_positions[:, req_pool_idx, :, :] = -1
+
+    def abort_staging_request(self, req: Req) -> None:
+        super().abort_staging_request(req)
+        self._clear_resident_tracking(req.req_pool_idx)
+
     def alloc_device_buffer(self, req: Req) -> None:
         """Separate persistent Sink slots from coordinator-owned Top-K slots."""
         req_idx = req.req_pool_idx
+        # A (re)allocated device buffer starts with no resident Top-K tokens.
+        self._clear_resident_tracking(req_idx)
         allocated_len = req.kv_allocated_len
         page_size = self.mem_pool_device.page_size
         sink_len = min(allocated_len, self.max_sink_tokens)
@@ -1062,6 +1105,7 @@ class MHAHiSparseCoordinator(HiSparseCoordinator):
         self._skip_first_backup[req_idx] = False
         self.req_prefill_len[req_idx] = 0
         self.req_sink_len[req_idx] = 0
+        self._clear_resident_tracking(req_idx)
 
     def swap_in_selected_pages(
         self,
