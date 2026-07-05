@@ -939,6 +939,26 @@ class MHAHiSparseCoordinator(HiSparseCoordinator):
             dtype=torch.int32,
             device=self.device,
         )
+        # Page-level residency tracking for page_size > 1. For each
+        # (layer, req_pool_idx, kv_head, fixed_page_slot) this records the
+        # request-local logical page id currently held in that page slot's kv_head
+        # slice, or -1 when empty. The physical fixed buffer stays token-slot based
+        # (top_k = topk_page_num * page_size token slots); this tracks page
+        # identity so the page-granularity set diff can skip whole resident pages.
+        # Same req_pool_idx ownership + invalidation discipline as the token
+        # tracking above. topk_page_num = top_k / page_size (>= 1).
+        topk_page_num = self.top_k // self.mem_pool_device.page_size
+        self.req_fixed_topk_resident_pages = torch.full(
+            (
+                self.mem_pool_device.layer_num,
+                max_num_req_slots,
+                self.mem_pool_device.head_num,
+                max(topk_page_num, 1),
+            ),
+            -1,
+            dtype=torch.int32,
+            device=self.device,
+        )
         # Runtime toggle (DEC-2): when True, verify-time swap-in reuses already
         # resident Top-K KV and only copies missing tokens; when False, the
         # unconditional copy path runs unchanged (the equivalence oracle). When
@@ -951,11 +971,14 @@ class MHAHiSparseCoordinator(HiSparseCoordinator):
     def _clear_resident_tracking(self, req_pool_idx: int) -> None:
         """Invalidate all fixed Top-K residency for a request pool slot.
 
-        Called on request finish/abort and on device-buffer (re)allocation so a
-        reused pool slot starts from clean ownership and no stale token is ever
-        matched as resident.
+        Called on request finish/abort and on device-buffer (re)allocation /
+        resize / reinitialization so a reused pool slot starts from clean
+        ownership and no stale token or page is ever matched as resident.
+        Clears BOTH the token-level and page-level tracking so either residency
+        path is safe after a lifecycle event.
         """
         self.req_fixed_topk_resident_token_positions[:, req_pool_idx, :, :] = -1
+        self.req_fixed_topk_resident_pages[:, req_pool_idx, :, :] = -1
 
     def abort_staging_request(self, req: Req) -> None:
         super().abort_staging_request(req)

@@ -7,7 +7,7 @@ def main():
     llm = sgl.Engine(
         model_path=model_path,
         # log_level="critical",
-        mem_fraction_static=0.7,
+        mem_fraction_static=0.4,
         tp_size=1,
         page_size=16,
         attention_backend="sparseflashinfer",

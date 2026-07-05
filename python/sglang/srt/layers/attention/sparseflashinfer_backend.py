@@ -23,8 +23,10 @@ except Exception:
 
 from sglang.jit_kernel.hisparse import (
     load_headwise_cache_to_device_buffer_mha,
+    prepare_headwise_pages_cuda,
     prepare_headwise_tokens_cuda,
     residency_swap_in_mha,
+    residency_swap_in_pages_mha,
 )
 from sglang.kernel_api_logging import debug_kernel_api
 from sglang.srt.compilation.piecewise_context_manager import is_in_piecewise_cuda_graph
@@ -375,6 +377,15 @@ class SparseFlashInferAttnBackend(AttentionBackend):
             token_k = topk_pages * self.sparse_algorithm_runtime.config.page_size
             self.quest_token_buffer = torch.empty(
                 (max_bs, max_q_heads, token_k),
+                dtype=torch.int32,
+                device=model_runner.device,
+            )
+            # Preallocated selected-page-id output for page-level (page_size > 1)
+            # residency: [max_bs, max_q_heads, topk_pages], sliced per decode step.
+            # Populated by the fused Quest op's optional page output and consumed
+            # by the page-wise union + page residency swap-in.
+            self.quest_page_buffer = torch.empty(
+                (max_bs, max_q_heads, topk_pages),
                 dtype=torch.int32,
                 device=model_runner.device,
             )
@@ -1218,6 +1229,17 @@ class SparseFlashInferAttnBackend(AttentionBackend):
         top_k_result = self.quest_token_buffer[
             :batch_size, :q_head_num, :token_k
         ]
+        # For page_size > 1 residency we also expose the selected page ids so the
+        # downstream union/residency stays at page granularity. The buffer is
+        # sliced (CUDA-graph-safe, preallocated) and passed as the fused op's
+        # optional page output; page_size == 1 keeps the token-only path.
+        if page_size > 1:
+            top_k_pages = self.quest_page_buffer[
+                :batch_size, :q_head_num, :topk_pages
+            ]
+        else:
+            top_k_pages = None
+        self.quest_page_result = top_k_pages
 
         # The int32 seq_lens/sparse_lens are hoisted to once-per-decode-step
         # persistent views built alongside sparse_decode_lens. Fail fast (no host
@@ -1253,6 +1275,7 @@ class SparseFlashInferAttnBackend(AttentionBackend):
             top_k_result,
             page_size,
             topk_pages,
+            top_k_pages,
         )
         return top_k_result
 
@@ -1379,23 +1402,46 @@ class SparseFlashInferAttnBackend(AttentionBackend):
         residency_skip_enabled = getattr(
             coordinator, "residency_skip_enabled", False
         )
-        if residency_skip_enabled:
-            page_size = self.sparse_algorithm_runtime.config.page_size
-            if page_size != 1:
-                # Fail fast: this residency path treats a token position as a page
-                # identity, which only holds at page_size == 1. Do NOT silently
-                # downgrade to the unconditional path when skip is ON, so a
-                # disabled optimization can never be mistaken for an enabled one.
+        page_size = self.sparse_algorithm_runtime.config.page_size
+        if residency_skip_enabled and page_size > 1:
+            # Page-level residency (page_size > 1): keep page identity through the
+            # union and set diff, expanding each miss page to its page_size token
+            # copies inside the kernel. active_len is page-aligned per the
+            # all-pages-full precondition (a fail-fast guard lives in
+            # call_begin_forward); active_page_len = active_len / page_size is a
+            # pure device op (no host sync, CUDA-graph safe). top_k_pages is the
+            # per-step selected-page slice stashed by the fused select.
+            top_k_pages = getattr(self, "quest_page_result", None)
+            if top_k_pages is None:
                 raise RuntimeError(
-                    "Residency-aware swap-in requires page_size == 1, got "
-                    f"{page_size}. Disable coordinator.residency_skip_enabled to "
-                    "run the unconditional baseline for larger page sizes."
+                    "Page-level residency requires selected page ids, but "
+                    "quest_page_result is not set for this decode step."
                 )
-            # Reuse resident Top-K KV across decode steps: skip the H2D copy for
-            # tokens already resident, evict tokens no longer selected, load only
-            # the missing ones. resident_tokens is the per-layer slice indexed by
-            # req_pool_idx; sparse_lens is consumed as the attended window length
-            # (never recomputed here).
+            headwise_pages, headwise_page_lens = prepare_headwise_pages_cuda(
+                top_k_pages=top_k_pages.to(torch.int32).contiguous(),
+                page_lens=(sparse_lens // page_size),
+                kv_head_num=kv_head_num,
+            )
+            topk_page_num = num_top_k // page_size
+            residency_swap_in_pages_mha(
+                new_pages=headwise_pages,
+                resident_pages=coordinator.req_fixed_topk_resident_pages[layer_id],
+                host_cache_locs=coordinator.req_to_host_pool,
+                fixed_device_locs=fixed_device_locs,
+                host_cache_k=host_k,
+                host_cache_v=host_v,
+                device_buffer_k=device_k,
+                device_buffer_v=device_v,
+                req_pool_indices=req_pool_indices,
+                seq_lens=seq_lens,
+                active_page_lens=(sparse_lens // page_size),
+                item_size_bytes=item_size_bytes,
+                page_k=topk_page_num,
+                page_size=page_size,
+                counters=getattr(coordinator, "residency_counters", None),
+            )
+        elif residency_skip_enabled:
+            # Token-level residency (page_size == 1): the already-verified path.
             residency_swap_in_mha(
                 new_tokens=headwise_tokens,
                 resident_tokens=coordinator.req_fixed_topk_resident_token_positions[
@@ -1720,6 +1766,27 @@ class SparseFlashInferIndicesUpdaterDecode:
             sparse_lens = torch.clamp(
                 eligible_history_lens, max=coordinator.top_k
             )
+            # Page-residency fail-fast (once per decode step, CPU tensors only, no
+            # device sync): when residency skip is ON and page_size > 1, the active
+            # window must be page-aligned (all-pages-full precondition). A
+            # misconfiguration raises here instead of silently producing a wrong
+            # resident page set. page_size == 1 and skip OFF are unaffected.
+            page_size = self.attn_backend.sparse_algorithm_runtime.config.page_size
+            if (
+                page_size > 1
+                and getattr(coordinator, "residency_skip_enabled", False)
+            ):
+                sparse_lens_cpu = torch.clamp(
+                    prefill_lens_cpu - sink_lens_cpu, max=coordinator.top_k
+                )
+                if bool((sparse_lens_cpu % page_size != 0).any().item()):
+                    raise RuntimeError(
+                        "Page-level residency skip requires page-aligned active "
+                        f"lengths (active_len % page_size == 0, page_size={page_size}), "
+                        f"got sparse_lens={sparse_lens_cpu.tolist()}. Disable "
+                        "coordinator.residency_skip_enabled to run the unconditional "
+                        "baseline for unaligned lengths."
+                    )
             recent_lens = paged_kernel_lens - prefill_lens
             attention_lens = sink_lens + sparse_lens + recent_lens
             kv_indptr[0] = 0

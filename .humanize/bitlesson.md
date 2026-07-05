@@ -50,6 +50,16 @@ Constraints: Valid runtime inputs never trigger the guards (upstream validates h
 Validation Evidence: test_skipped_copy_not_marked_resident (invalid token >= seq_len leaves slot -1, valid tokens resident); full suite 14 passed; compute-sanitizer memcheck/racecheck 0 errors on the cached build. Codex review issue #4.
 Source Rounds: 0
 
+## Lesson: page-residency-full-page-write-gate
+Lesson ID: BL-20260705-page-full-write-gate
+Scope: python/sglang/jit_kernel/csrc/hisparse.cuh (residency_swap_in_pages_kernel)
+Problem Description: In a page-level residency kernel where one warp copies all page_size token slots of a miss page and then a separate phase marks the page resident, gating the tracking write on a "wrote_any" boolean (at least one offset copied) is too weak: a partially-copied page (some offsets guarded out by token>=seq_len or host_loc<0) would be marked resident over an incompletely written page, violating "resident only after ALL page_size K/V slots are written" and breaking page-set-equality (a partially-loaded page should NOT be published).
+Root Cause: "wrote_any" conflates "some data written" with "whole page complete"; the invariant requires whole-page completion before publishing residency.
+Solution: Count the offsets actually written (`wrote_count`) and publish residency only when `wrote_count == page_size` (the whole page). Keep the block barrier (`__syncthreads()` so all warps' pages finish) + `__threadfence()` (global visibility) before the tracking-store phase; a partial or fully-skipped page stays -1 (never resident). Under the all-pages-full precondition wrote_count always equals page_size, so behavior is unchanged on the happy path while the invariant is now strict.
+Constraints: Assumes one warp owns one whole page (all its offsets). Precondition: active_len page-aligned (fail-fast elsewhere). Mirrors the token-kernel lesson [[BL-20260705-residency-track-after-copy]].
+Validation Evidence: test_residency_swap_in_pages.py test_skipped_copy_not_marked_resident (page 100 fully out-of-range -> stays -1) + full suite 16 passed; compute-sanitizer memcheck/racecheck 0 errors/0 hazards. Codex review issues #1/#3.
+Source Rounds: 0
+
 ## Lesson: hoisted-per-step-int32-length-lifecycle
 Lesson ID: BL-20260704-hoisted-length-lifecycle
 Scope: python/sglang/srt/layers/attention/sparseflashinfer_backend.py

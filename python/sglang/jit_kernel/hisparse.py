@@ -366,6 +366,198 @@ def residency_swap_in_mha(
 
 
 @functools.cache
+def _jit_residency_swap_in_pages_module(
+    item_size_bytes: int,
+    block_size: int,
+    page_k: int,
+    hash_size: int,
+    enable_stats: bool,
+) -> Module:
+    template_args = make_cpp_args(block_size, page_k, hash_size, enable_stats)
+    cache_args = make_cpp_args(
+        item_size_bytes, block_size, page_k, hash_size, enable_stats
+    )
+    return load_jit(
+        "residency_swap_in_pages",
+        *cache_args,
+        cuda_files=["hisparse.cuh"],
+        cuda_wrappers=[
+            ("residency_swap_in_pages", f"residency_swap_in_pages<{template_args}>"),
+        ],
+    )
+
+
+def residency_swap_in_pages_mha(
+    new_pages: torch.Tensor,
+    resident_pages: torch.Tensor,
+    host_cache_locs: torch.Tensor,
+    fixed_device_locs: torch.Tensor,
+    host_cache_k: torch.Tensor,
+    host_cache_v: torch.Tensor,
+    device_buffer_k: torch.Tensor,
+    device_buffer_v: torch.Tensor,
+    req_pool_indices: torch.Tensor,
+    seq_lens: torch.Tensor,
+    active_page_lens: torch.Tensor,
+    item_size_bytes: int,
+    page_k: int,
+    page_size: int,
+    counters: Optional[torch.Tensor] = None,
+    block_size: int = 256,
+    num_real_reqs: Optional[torch.Tensor] = None,
+) -> None:
+    """Page-level (page_size > 1) residency-aware head-wise MHA swap-in.
+
+    For each ``(batch, kv_head)`` this computes a page set diff of the deduped
+    selected pages ``new_pages[b, kv_head, :active_page_len]`` against the
+    resident page IDs ``resident_pages[req_idx, kv_head, :]`` (``req_idx =
+    req_pool_indices[b]``), skips the H2D copy for pages already resident, and
+    loads each missing page by copying all ``page_size`` token slots via per-token
+    ``host_cache_locs[req, page_id*page_size + offset]`` lookups into the fixed
+    destination token slots ``fixed_device_locs[b, kv_head, fixed_page_slot*
+    page_size + offset]``. ``resident_pages`` (the per-layer slice of the
+    coordinator page tracking) is updated in place only after a page's full K/V is
+    written. ``counters=None`` selects the zero-overhead no-stats variant; an
+    ``int64[4]`` tensor accumulates ``[hit, miss, skipped, loaded]`` PAGE counts.
+    """
+    if fixed_device_locs.dtype != torch.int64:
+        raise ValueError(
+            "fixed_device_locs must be torch.int64 because the CUDA kernel "
+            f"reads it as int64_t*, got {fixed_device_locs.dtype}"
+        )
+    if resident_pages.dtype != torch.int32:
+        raise ValueError(f"resident_pages must be torch.int32, got {resident_pages.dtype}")
+    if new_pages.dtype != torch.int32:
+        raise ValueError(f"new_pages must be torch.int32, got {new_pages.dtype}")
+
+    hash_size = 1
+    while hash_size < page_k * 2:
+        hash_size *= 2
+
+    enable_stats = counters is not None
+    if enable_stats and counters.numel() < 4:
+        raise ValueError("counters must have at least 4 elements [hit,miss,skip,load]")
+
+    module = _jit_residency_swap_in_pages_module(
+        item_size_bytes,
+        block_size,
+        page_k,
+        hash_size,
+        enable_stats,
+    )
+
+    if num_real_reqs is None:
+        num_real_reqs = torch.tensor(
+            [new_pages.size(0)], dtype=torch.int32, device=new_pages.device
+        )
+
+    counters_arg = (
+        counters
+        if enable_stats
+        else torch.empty((), dtype=torch.int64, device=new_pages.device)
+    )
+
+    module.residency_swap_in_pages(
+        new_pages,
+        resident_pages,
+        host_cache_locs,
+        fixed_device_locs,
+        host_cache_k,
+        host_cache_v,
+        device_buffer_k,
+        device_buffer_v,
+        req_pool_indices,
+        seq_lens,
+        active_page_lens,
+        num_real_reqs,
+        counters_arg,
+        page_size,
+        item_size_bytes,
+    )
+
+
+@functools.cache
+def _jit_prepare_headwise_pages_module(
+    block_size: int,
+    page_k: int,
+    q_per_kv_group: int,
+    hash_size: int,
+) -> Module:
+    template_args = make_cpp_args(block_size, page_k, q_per_kv_group, hash_size)
+    cache_args = make_cpp_args(block_size, page_k, q_per_kv_group, hash_size)
+    return load_jit(
+        "prepare_headwise_pages",
+        *cache_args,
+        cuda_files=["hisparse.cuh"],
+        cuda_wrappers=[
+            (
+                "prepare_headwise_pages_cuda",
+                f"prepare_headwise_pages_cuda<{template_args}>",
+            )
+        ],
+    )
+
+
+def prepare_headwise_pages_cuda(
+    top_k_pages: torch.Tensor,
+    page_lens: torch.Tensor,
+    kv_head_num: int,
+    block_size: int = 256,
+    hash_size: Optional[int] = None,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Per-(request, kv_head) page-ID union/dedup for page_size > 1 residency.
+
+    Consumes selected page IDs ``top_k_pages [B, QH, page_k]`` and the per-batch
+    active page count ``page_lens [B]`` (``active_page_len = active_len /
+    page_size``) and produces deduplicated ``headwise_pages [B, KVH, page_k]``
+    (``-1`` padded) plus ``headwise_page_lens [B, KVH]`` (unique page count). The
+    union key is the request-local logical page ID; duplicate pages across the
+    q-heads of a kv group collapse to one entry, and ``-1`` padding is ignored.
+    """
+    if top_k_pages.dim() != 3:
+        raise ValueError(f"top_k_pages must be [B, QH, page_k], got {top_k_pages.shape}")
+    if top_k_pages.dtype != torch.int32:
+        raise ValueError(f"top_k_pages must be torch.int32, got {top_k_pages.dtype}")
+
+    batch_size, q_head_num, page_k = top_k_pages.shape
+    if q_head_num % kv_head_num != 0:
+        raise ValueError(f"Q heads {q_head_num} not divisible by KV heads {kv_head_num}")
+    if page_lens.shape[0] != batch_size:
+        raise ValueError("page_lens must be [B]")
+
+    q_per_kv_group = q_head_num // kv_head_num
+    if hash_size is None:
+        hash_size = 1
+        while hash_size < page_k * 2:
+            hash_size *= 2
+
+    headwise_pages = torch.empty(
+        (batch_size, kv_head_num, page_k),
+        dtype=torch.int32,
+        device=top_k_pages.device,
+    )
+    headwise_page_lens = torch.empty(
+        (batch_size, kv_head_num),
+        dtype=torch.int32,
+        device=top_k_pages.device,
+    )
+
+    module = _jit_prepare_headwise_pages_module(
+        block_size=block_size,
+        page_k=page_k,
+        q_per_kv_group=q_per_kv_group,
+        hash_size=hash_size,
+    )
+    module.prepare_headwise_pages_cuda(
+        top_k_pages.contiguous(),
+        page_lens.contiguous(),
+        headwise_pages,
+        headwise_page_lens,
+    )
+    return headwise_pages, headwise_page_lens
+
+
+@functools.cache
 def _jit_prepare_headwise_tokens_module(
     block_size: int,
     num_top_k: int,
