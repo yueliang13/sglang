@@ -1305,6 +1305,294 @@ void residency_swap_in_pages(
 #undef PAGE_RES_LAUNCH
 }
 
+// Fused page-level residency swap-in (page_size > 1) for the small target shape.
+//
+// One block handles one (batch, kv_head). It does, in a single launch, what the
+// two-stage path (prepare_headwise_pages_cuda union + residency_swap_in_pages
+// set-diff/copy) did:
+//   Phase A (union): deterministic linear-scan q-head->kv-head dedup of
+//     top_k_pages[b, kv_head*Q_PER_KV + g, 0:active_page_len] into selected_pages
+//     (first-seen order; padding -1 ignored). The resulting SET equals the hash
+//     oracle's set (order is irrelevant to the downstream set-diff).
+//   Phase B (set-diff): for each selected page, linear-scan the resident pages;
+//     a hit keeps that slot and skips the copy, a miss is recorded.
+//   Phase C (assign): compact non-kept (evictable) slots ascending and pair them
+//     with the misses; a kept slot is never a miss target.
+//   Phase D (copy): one warp per miss page copies all PAGE_SIZE token slots
+//     (per-token req_to_host_pool lookup; guards) into the fixed page slot.
+//   Phase E (track): after a block barrier + threadfence, mark a page resident
+//     only if its whole page (all PAGE_SIZE tokens, K and V) was written.
+// The cheap control logic (A-C) runs in thread 0 (page_k is tiny); only the copy
+// is parallel. PAGE_K / PAGE_SIZE / Q_PER_KV are template params (static shared
+// arrays, unrolled copy). Correctness = order-independent page-set equality.
+template <
+    int BLOCK_SIZE,
+    int PAGE_K,
+    int PAGE_SIZE,
+    int Q_PER_KV,
+    bool ENABLE_STATS,
+    typename SeqLensT,
+    typename PageLensT,
+    typename ReqPoolIndicesT>
+__global__ void fused_page_residency_swap_in_kernel(
+    const int32_t* __restrict__ top_k_pages,         // [B, QH, PAGE_K]
+    int32_t* __restrict__ resident_pages,            // [max_req, KVH, PAGE_K] (layer slice)
+    const int64_t* __restrict__ host_cache_locs,     // [max_req, ctx] per-token
+    const int64_t* __restrict__ fixed_device_locs,   // [B, KVH, PAGE_K*PAGE_SIZE]
+    const void* __restrict__ host_cache_k,
+    const void* __restrict__ host_cache_v,
+    void* __restrict__ device_buffer_k,
+    void* __restrict__ device_buffer_v,
+    const ReqPoolIndicesT* __restrict__ req_pool_indices,  // [B]
+    const SeqLensT* __restrict__ seq_lens,           // [B]
+    const PageLensT* __restrict__ active_page_lens,  // [B]
+    const int32_t* __restrict__ num_real_reqs,
+    int64_t* __restrict__ counters,                  // [4] pages, or nullptr
+    int64_t top_k_stride_0,
+    int64_t top_k_stride_1,
+    int64_t resident_stride_0,
+    int64_t resident_stride_1,
+    int64_t fixed_locs_stride_0,
+    int64_t fixed_locs_stride_1,
+    int64_t host_cache_locs_stride_0,
+    int64_t host_k_stride_0,
+    int64_t host_k_stride_1,
+    int64_t host_v_stride_0,
+    int64_t host_v_stride_1,
+    int64_t device_k_stride_0,
+    int64_t device_k_stride_1,
+    int64_t device_v_stride_0,
+    int64_t device_v_stride_1,
+    int64_t dtype_size_bytes,
+    int64_t item_size_bytes) {
+  const int bid = blockIdx.x;
+  const int kv_head = blockIdx.y;
+  if (bid >= num_real_reqs[0]) return;
+
+  const int tid = threadIdx.x;
+  const int lane_id = tid % WARP_SIZE;
+  const int warp_id = tid / WARP_SIZE;
+  constexpr int NUM_WARPS = BLOCK_SIZE / WARP_SIZE;
+
+  __shared__ int32_t s_sel[PAGE_K];    // deduped selected page ids
+  __shared__ int32_t s_res[PAGE_K];    // resident page id per slot
+  __shared__ int32_t s_kept[PAGE_K];   // 1 if resident slot kept (hit)
+  __shared__ int32_t s_hit[PAGE_K];    // per-miss "page written" flag
+  __shared__ int32_t s_miss[PAGE_K];   // compacted miss selected-page indices
+  __shared__ int32_t s_evict[PAGE_K];  // compacted evict slot indices
+  __shared__ int s_count;              // number of unique selected pages
+  __shared__ int s_nmiss;              // number of misses
+
+  const int64_t req_idx = req_pool_indices[bid];
+  const int64_t seq_len = seq_lens[bid];
+  int active = static_cast<int>(active_page_lens[bid]);
+  if (active > PAGE_K) active = PAGE_K;
+
+  for (int i = tid; i < active; i += BLOCK_SIZE) {
+    s_kept[i] = 0;
+    s_res[i] = resident_pages[req_idx * resident_stride_0 + kv_head * resident_stride_1 + i];
+  }
+  __syncthreads();
+
+  // Phase A-C: union + set-diff + miss/evict lists (serial, deterministic).
+  if (tid == 0) {
+    int count = 0;
+    for (int g = 0; g < Q_PER_KV; ++g) {
+      const int q = kv_head * Q_PER_KV + g;
+      for (int ps = 0; ps < active; ++ps) {
+        const int32_t page = top_k_pages[bid * top_k_stride_0 + q * top_k_stride_1 + ps];
+        if (page < 0) continue;  // padding is never a page
+        bool found = false;
+        for (int k = 0; k < count; ++k) {
+          if (s_sel[k] == page) { found = true; break; }
+        }
+        // Cap at `active` (not PAGE_K): under the all-pages-full precondition
+        // unique == active, so this is a no-op; if the precondition were ever
+        // violated (overflow), this makes the truncation a deterministic
+        // first-seen cut and keeps num_miss <= |evict slots| so s_evict is never
+        // read out of bounds.
+        if (!found && count < active) s_sel[count++] = page;
+      }
+    }
+    s_count = count;
+    int nmiss = 0;
+    for (int j = 0; j < count; ++j) {
+      const int32_t page = s_sel[j];
+      int slot = -1;
+      for (int s = 0; s < active; ++s) {
+        if (s_res[s] == page) { slot = s; break; }
+      }
+      if (slot >= 0) { s_kept[slot] = 1; }
+      else { s_miss[nmiss++] = j; }
+    }
+    int ne = 0;
+    for (int s = 0; s < active; ++s) {
+      if (s_kept[s] == 0) s_evict[ne++] = s;
+    }
+    s_nmiss = nmiss;  // ne == nmiss when count == active (all-pages-full precondition)
+  }
+  __syncthreads();
+
+  const int num_miss = s_nmiss;
+  for (int i = tid; i < num_miss; i += BLOCK_SIZE) s_hit[i] = 0;
+  __syncthreads();
+
+  // Phase D: one warp per miss page copies all PAGE_SIZE token slots.
+  for (int i = warp_id; i < num_miss; i += NUM_WARPS) {
+    const int j = s_miss[i];
+    const int s = s_evict[i];
+    const int32_t page = s_sel[j];
+    if (page < 0) continue;
+    const int64_t page_start = (int64_t)page * PAGE_SIZE;
+    int wrote_count = 0;
+#pragma unroll
+    for (int off = 0; off < PAGE_SIZE; ++off) {
+      const int64_t src_token = page_start + off;
+      if (src_token >= seq_len) continue;
+      const int64_t host_loc = host_cache_locs[req_idx * host_cache_locs_stride_0 + src_token];
+      if (host_loc < 0) continue;
+      const int64_t device_loc =
+          fixed_device_locs[bid * fixed_locs_stride_0 + kv_head * fixed_locs_stride_1 +
+                            (int64_t)s * PAGE_SIZE + off];
+      if (device_loc < 0) continue;
+
+      const auto src_k = static_cast<const char*>(host_cache_k) +
+                         (host_loc * host_k_stride_0 + kv_head * host_k_stride_1) * dtype_size_bytes;
+      auto dst_k = static_cast<char*>(device_buffer_k) +
+                   (device_loc * device_k_stride_0 + kv_head * device_k_stride_1) * dtype_size_bytes;
+      transfer_item_warp(lane_id, src_k, dst_k, item_size_bytes);
+      if (host_cache_v != nullptr && device_buffer_v != nullptr) {
+        const auto src_v = static_cast<const char*>(host_cache_v) +
+                           (host_loc * host_v_stride_0 + kv_head * host_v_stride_1) * dtype_size_bytes;
+        auto dst_v = static_cast<char*>(device_buffer_v) +
+                     (device_loc * device_v_stride_0 + kv_head * device_v_stride_1) * dtype_size_bytes;
+        transfer_item_warp(lane_id, src_v, dst_v, item_size_bytes);
+      }
+      ++wrote_count;
+    }
+    if (lane_id == 0 && wrote_count == PAGE_SIZE) s_hit[i] = 1;
+  }
+
+  __syncthreads();
+  __threadfence();
+
+  // Phase E: a page is resident only after its whole page (all PAGE_SIZE tokens,
+  // K and V) is written.
+  for (int i = tid; i < num_miss; i += BLOCK_SIZE) {
+    const int s = s_evict[i];
+    resident_pages[req_idx * resident_stride_0 + kv_head * resident_stride_1 + s] =
+        (s_hit[i] != 0) ? s_sel[s_miss[i]] : -1;
+  }
+
+  if (ENABLE_STATS && tid == 0 && counters != nullptr) {
+    const int hits = s_count - num_miss;
+    atomicAdd(reinterpret_cast<unsigned long long*>(counters + 0), (unsigned long long)hits);
+    atomicAdd(reinterpret_cast<unsigned long long*>(counters + 1), (unsigned long long)num_miss);
+    atomicAdd(reinterpret_cast<unsigned long long*>(counters + 2), (unsigned long long)hits);
+    atomicAdd(reinterpret_cast<unsigned long long*>(counters + 3), (unsigned long long)num_miss);
+  }
+}
+
+template <int BLOCK_SIZE, int PAGE_K, int PAGE_SIZE, int Q_PER_KV, bool ENABLE_STATS>
+void fused_page_residency_swap_in(
+    tvm::ffi::TensorView top_k_pages,
+    tvm::ffi::TensorView resident_pages,
+    tvm::ffi::TensorView host_cache_locs,
+    tvm::ffi::TensorView fixed_device_locs,
+    tvm::ffi::TensorView host_cache_k,
+    tvm::ffi::TensorView host_cache_v,
+    tvm::ffi::TensorView device_buffer_k,
+    tvm::ffi::TensorView device_buffer_v,
+    tvm::ffi::TensorView req_pool_indices,
+    tvm::ffi::TensorView seq_lens,
+    tvm::ffi::TensorView active_page_lens,
+    tvm::ffi::TensorView num_real_reqs,
+    tvm::ffi::TensorView counters,
+    int64_t item_size_bytes) {
+  using namespace host;
+
+  const int64_t bs = top_k_pages.shape()[0];
+  const int64_t kv_heads = fixed_device_locs.shape()[1];
+  const auto device = LaunchKernel::resolve_device(top_k_pages.device());
+  const dim3 grid(bs, kv_heads);
+  const int64_t dtype_size_bytes = host_cache_k.dtype().bits / 8;
+
+  int64_t* counters_ptr =
+      (ENABLE_STATS && counters.ndim() != 0)
+          ? static_cast<int64_t*>(counters.data_ptr())
+          : nullptr;
+
+  auto launch = [&](auto kernel_fn, const auto* seq_ptr, const auto* page_ptr,
+                    const auto* rpi_ptr) {
+    LaunchKernel(grid, BLOCK_SIZE, device, 0)(
+        kernel_fn,
+        static_cast<const int32_t*>(top_k_pages.data_ptr()),
+        static_cast<int32_t*>(resident_pages.data_ptr()),
+        static_cast<const int64_t*>(host_cache_locs.data_ptr()),
+        static_cast<const int64_t*>(fixed_device_locs.data_ptr()),
+        host_cache_k.data_ptr(),
+        host_cache_v.ndim() == 0 ? (const void*)nullptr : host_cache_v.data_ptr(),
+        device_buffer_k.data_ptr(),
+        device_buffer_v.ndim() == 0 ? (void*)nullptr : device_buffer_v.data_ptr(),
+        rpi_ptr,
+        seq_ptr,
+        page_ptr,
+        static_cast<const int32_t*>(num_real_reqs.data_ptr()),
+        counters_ptr,
+        top_k_pages.strides()[0],
+        top_k_pages.strides()[1],
+        resident_pages.strides()[0],
+        resident_pages.strides()[1],
+        fixed_device_locs.strides()[0],
+        fixed_device_locs.strides()[1],
+        host_cache_locs.strides()[0],
+        host_cache_k.strides()[0],
+        host_cache_k.strides()[1],
+        host_cache_v.ndim() == 0 ? 0 : host_cache_v.strides()[0],
+        host_cache_v.ndim() == 0 ? 0 : host_cache_v.strides()[1],
+        device_buffer_k.strides()[0],
+        device_buffer_k.strides()[1],
+        device_buffer_v.ndim() == 0 ? 0 : device_buffer_v.strides()[0],
+        device_buffer_v.ndim() == 0 ? 0 : device_buffer_v.strides()[1],
+        dtype_size_bytes,
+        item_size_bytes);
+  };
+
+  const auto seq_dtype = seq_lens.dtype();
+  const auto page_dtype = active_page_lens.dtype();
+  const auto rpi_dtype = req_pool_indices.dtype();
+  const bool seq_i64 = (seq_dtype.code == kDLInt && seq_dtype.bits == 64);
+  const bool page_i64 = (page_dtype.code == kDLInt && page_dtype.bits == 64);
+  const bool rpi_i64 = (rpi_dtype.code == kDLInt && rpi_dtype.bits == 64);
+
+#define FUSED_PAGE_LAUNCH(SEQT, PAGET, RPIT)                                          \
+  launch(                                                                            \
+      fused_page_residency_swap_in_kernel<BLOCK_SIZE, PAGE_K, PAGE_SIZE, Q_PER_KV,   \
+                                          ENABLE_STATS, SEQT, PAGET, RPIT>,          \
+      static_cast<const SEQT*>(seq_lens.data_ptr()),                                 \
+      static_cast<const PAGET*>(active_page_lens.data_ptr()),                        \
+      static_cast<const RPIT*>(req_pool_indices.data_ptr()))
+
+  if (seq_i64) {
+    if (page_i64) {
+      if (rpi_i64) FUSED_PAGE_LAUNCH(int64_t, int64_t, int64_t);
+      else FUSED_PAGE_LAUNCH(int64_t, int64_t, int32_t);
+    } else {
+      if (rpi_i64) FUSED_PAGE_LAUNCH(int64_t, int32_t, int64_t);
+      else FUSED_PAGE_LAUNCH(int64_t, int32_t, int32_t);
+    }
+  } else {
+    if (page_i64) {
+      if (rpi_i64) FUSED_PAGE_LAUNCH(int32_t, int64_t, int64_t);
+      else FUSED_PAGE_LAUNCH(int32_t, int64_t, int32_t);
+    } else {
+      if (rpi_i64) FUSED_PAGE_LAUNCH(int32_t, int32_t, int64_t);
+      else FUSED_PAGE_LAUNCH(int32_t, int32_t, int32_t);
+    }
+  }
+#undef FUSED_PAGE_LAUNCH
+}
+
 template <int BLOCK_SIZE, int NUM_TOP_K, int Q_PER_KV_GROUP, int HASH_SIZE, typename ReqPoolIndicesT, typename SparseLensT>
 __global__ void prepare_headwise_tokens_kernel(
     const int32_t* __restrict__ top_k_result,

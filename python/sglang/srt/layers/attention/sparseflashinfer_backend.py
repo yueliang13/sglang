@@ -22,6 +22,8 @@ except Exception:
     headwise_pages_to_tokens = None
 
 from sglang.jit_kernel.hisparse import (
+    FUSED_PAGE_SUPPORTED_PAGE_SIZES,
+    fused_page_residency_swap_in_mha,
     load_headwise_cache_to_device_buffer_mha,
     prepare_headwise_pages_cuda,
     prepare_headwise_tokens_cuda,
@@ -388,6 +390,12 @@ class SparseFlashInferAttnBackend(AttentionBackend):
                 (max_bs, max_q_heads, topk_pages),
                 dtype=torch.int32,
                 device=model_runner.device,
+            )
+            # Preallocated [1] int32 "number of real requests" for the fused page
+            # residency kernel. Filled in place (no alloc) each step so the fused
+            # swap-in path allocates nothing on the hot path (CUDA-graph safe).
+            self._fused_num_real_reqs = torch.zeros(
+                1, dtype=torch.int32, device=model_runner.device
             )
             self._sparse_prefill_lens_i32_buf = torch.empty(
                 (max_bs,), dtype=torch.int32, device=model_runner.device
@@ -1438,30 +1446,66 @@ class SparseFlashInferAttnBackend(AttentionBackend):
                     "Page-level residency requires selected page ids, but "
                     "quest_page_result is not set for this decode step."
                 )
-            headwise_pages, headwise_page_lens = prepare_headwise_pages_cuda(
-                top_k_pages=top_k_pages.to(torch.int32).contiguous(),
-                page_lens=(sparse_lens // page_size),
-                kv_head_num=kv_head_num,
-            )
-            profile_events[2].record()
+            top_k_pages = top_k_pages.to(torch.int32).contiguous()
             topk_page_num = num_top_k // page_size
-            residency_swap_in_pages_mha(
-                new_pages=headwise_pages,
-                resident_pages=coordinator.req_fixed_topk_resident_pages[layer_id],
-                host_cache_locs=coordinator.req_to_host_pool,
-                fixed_device_locs=fixed_device_locs,
-                host_cache_k=host_k,
-                host_cache_v=host_v,
-                device_buffer_k=device_k,
-                device_buffer_v=device_v,
-                req_pool_indices=req_pool_indices,
-                seq_lens=seq_lens,
-                active_page_lens=(sparse_lens // page_size),
-                item_size_bytes=item_size_bytes,
-                page_k=topk_page_num,
-                page_size=page_size,
-                counters=getattr(coordinator, "residency_counters", None),
-            )
+            active_page_lens = sparse_lens // page_size
+            resident_pages_layer = coordinator.req_fixed_topk_resident_pages[layer_id]
+            counters = getattr(coordinator, "residency_counters", None)
+            if page_size in FUSED_PAGE_SUPPORTED_PAGE_SIZES:
+                # Fused single-kernel page residency: in-kernel q->kv union +
+                # set-diff + full-page copy, dropping the prepare_headwise_pages
+                # launch and the headwise_pages/headwise_page_lens tensors. The
+                # preallocated num_real_reqs is filled in place (no hot-path
+                # allocation), keeping the path CUDA-graph capturable.
+                q_head_num = top_k_pages.shape[1]
+                q_per_kv = q_head_num // kv_head_num
+                self._fused_num_real_reqs.fill_(top_k_pages.shape[0])
+                profile_events[2].record()
+                fused_page_residency_swap_in_mha(
+                    top_k_pages=top_k_pages,
+                    resident_pages=resident_pages_layer,
+                    host_cache_locs=coordinator.req_to_host_pool,
+                    fixed_device_locs=fixed_device_locs,
+                    host_cache_k=host_k,
+                    host_cache_v=host_v,
+                    device_buffer_k=device_k,
+                    device_buffer_v=device_v,
+                    req_pool_indices=req_pool_indices,
+                    seq_lens=seq_lens,
+                    active_page_lens=active_page_lens,
+                    item_size_bytes=item_size_bytes,
+                    page_k=topk_page_num,
+                    page_size=page_size,
+                    q_per_kv=q_per_kv,
+                    counters=counters,
+                    num_real_reqs=self._fused_num_real_reqs,
+                )
+            else:
+                # Fallback to the two-stage oracle for page_size values the fused
+                # kernel is not compiled for.
+                headwise_pages, headwise_page_lens = prepare_headwise_pages_cuda(
+                    top_k_pages=top_k_pages,
+                    page_lens=active_page_lens,
+                    kv_head_num=kv_head_num,
+                )
+                profile_events[2].record()
+                residency_swap_in_pages_mha(
+                    new_pages=headwise_pages,
+                    resident_pages=resident_pages_layer,
+                    host_cache_locs=coordinator.req_to_host_pool,
+                    fixed_device_locs=fixed_device_locs,
+                    host_cache_k=host_k,
+                    host_cache_v=host_v,
+                    device_buffer_k=device_k,
+                    device_buffer_v=device_v,
+                    req_pool_indices=req_pool_indices,
+                    seq_lens=seq_lens,
+                    active_page_lens=active_page_lens,
+                    item_size_bytes=item_size_bytes,
+                    page_k=topk_page_num,
+                    page_size=page_size,
+                    counters=counters,
+                )
             profile_events[3].record()
         elif residency_skip_enabled:
             # Token-level residency (page_size == 1): the already-verified path.

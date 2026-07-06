@@ -476,6 +476,144 @@ def residency_swap_in_pages_mha(
     )
 
 
+# page_size values the fused page-residency kernel is compiled for. An
+# unsupported page_size fails fast (the backend may fall back to the two-stage
+# oracle) so the JIT variant set stays bounded.
+FUSED_PAGE_SUPPORTED_PAGE_SIZES = (16, 32)
+
+# Per-device cached helper tensors so the fused wrapper allocates nothing on the
+# hot path (CUDA-graph capture safe): a scalar num_real_reqs default and a 0-dim
+# no-stats counters placeholder (ndim()==0 -> nullptr in C++).
+_FUSED_NO_STATS_PLACEHOLDER: dict = {}
+
+
+def _fused_no_stats_placeholder(device) -> torch.Tensor:
+    key = str(device)
+    t = _FUSED_NO_STATS_PLACEHOLDER.get(key)
+    if t is None:
+        t = torch.empty((), dtype=torch.int64, device=device)
+        _FUSED_NO_STATS_PLACEHOLDER[key] = t
+    return t
+
+
+@functools.cache
+def _jit_fused_page_residency_module(
+    item_size_bytes: int,
+    block_size: int,
+    page_k: int,
+    page_size: int,
+    q_per_kv: int,
+    enable_stats: bool,
+) -> Module:
+    template_args = make_cpp_args(
+        block_size, page_k, page_size, q_per_kv, enable_stats
+    )
+    cache_args = make_cpp_args(
+        item_size_bytes, block_size, page_k, page_size, q_per_kv, enable_stats
+    )
+    return load_jit(
+        "fused_page_residency_swap_in",
+        *cache_args,
+        cuda_files=["hisparse.cuh"],
+        cuda_wrappers=[
+            (
+                "fused_page_residency_swap_in",
+                f"fused_page_residency_swap_in<{template_args}>",
+            )
+        ],
+    )
+
+
+def fused_page_residency_swap_in_mha(
+    top_k_pages: torch.Tensor,
+    resident_pages: torch.Tensor,
+    host_cache_locs: torch.Tensor,
+    fixed_device_locs: torch.Tensor,
+    host_cache_k: torch.Tensor,
+    host_cache_v: torch.Tensor,
+    device_buffer_k: torch.Tensor,
+    device_buffer_v: torch.Tensor,
+    req_pool_indices: torch.Tensor,
+    seq_lens: torch.Tensor,
+    active_page_lens: torch.Tensor,
+    item_size_bytes: int,
+    page_k: int,
+    page_size: int,
+    q_per_kv: int,
+    counters: Optional[torch.Tensor] = None,
+    block_size: int = 256,
+    num_real_reqs: Optional[torch.Tensor] = None,
+) -> None:
+    """Fused page-level (page_size > 1) residency-aware head-wise MHA swap-in.
+
+    Consumes selected page IDs ``top_k_pages [B, QH, page_k]`` directly and, in a
+    single kernel per ``(batch, kv_head)``, does the q-head->kv-head page
+    union/dedup + page set-diff + full-page copy + ``resident_pages`` update —
+    replacing the two-stage ``prepare_headwise_pages_cuda`` +
+    ``residency_swap_in_pages_mha`` path. ``page_size`` is a compile-time template
+    param dispatched from an enumerated supported set; an unsupported ``page_size``
+    raises (the caller may fall back to the two-stage oracle). ``counters=None``
+    selects the zero-overhead no-stats variant.
+
+    Capture-safety: pass a preallocated ``num_real_reqs``; with ``counters=None``
+    the wrapper uses a per-device cached placeholder, so no tensor is allocated on
+    the hot path.
+    """
+    if page_size not in FUSED_PAGE_SUPPORTED_PAGE_SIZES:
+        raise RuntimeError(
+            f"fused_page_residency_swap_in_mha: unsupported page_size={page_size}; "
+            f"supported: {FUSED_PAGE_SUPPORTED_PAGE_SIZES}. Fall back to the "
+            "two-stage prepare_headwise_pages_cuda + residency_swap_in_pages_mha."
+        )
+    if fixed_device_locs.dtype != torch.int64:
+        raise ValueError(
+            f"fixed_device_locs must be torch.int64, got {fixed_device_locs.dtype}"
+        )
+    if resident_pages.dtype != torch.int32:
+        raise ValueError(f"resident_pages must be torch.int32, got {resident_pages.dtype}")
+    if top_k_pages.dtype != torch.int32:
+        raise ValueError(f"top_k_pages must be torch.int32, got {top_k_pages.dtype}")
+
+    enable_stats = counters is not None
+    if enable_stats and counters.numel() < 4:
+        raise ValueError("counters must have at least 4 elements [hit,miss,skip,load]")
+
+    module = _jit_fused_page_residency_module(
+        item_size_bytes,
+        block_size,
+        page_k,
+        page_size,
+        q_per_kv,
+        enable_stats,
+    )
+
+    if num_real_reqs is None:
+        num_real_reqs = torch.tensor(
+            [top_k_pages.size(0)], dtype=torch.int32, device=top_k_pages.device
+        )
+
+    counters_arg = counters if enable_stats else _fused_no_stats_placeholder(
+        top_k_pages.device
+    )
+
+    module.fused_page_residency_swap_in(
+        top_k_pages,
+        resident_pages,
+        host_cache_locs,
+        fixed_device_locs,
+        host_cache_k,
+        host_cache_v,
+        device_buffer_k,
+        device_buffer_v,
+        req_pool_indices,
+        seq_lens,
+        active_page_lens,
+        num_real_reqs,
+        counters_arg,
+        item_size_bytes,
+    )
+
+
 @functools.cache
 def _jit_prepare_headwise_pages_module(
     block_size: int,

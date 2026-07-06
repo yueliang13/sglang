@@ -60,6 +60,16 @@ Constraints: Assumes one warp owns one whole page (all its offsets). Preconditio
 Validation Evidence: test_residency_swap_in_pages.py test_skipped_copy_not_marked_resident (page 100 fully out-of-range -> stays -1) + full suite 16 passed; compute-sanitizer memcheck/racecheck 0 errors/0 hazards. Codex review issues #1/#3.
 Source Rounds: 0
 
+## Lesson: fused-union-cap-at-active-not-capacity
+Lesson ID: BL-20260706-fused-union-cap-active
+Scope: python/sglang/jit_kernel/csrc/hisparse.cuh (fused_page_residency_swap_in_kernel)
+Problem Description: A fused kernel that builds an in-block deduped `selected_pages` list and then pairs misses with a compacted `evict_slots` list can read `s_evict[i]` out of bounds if the number of selected (unique) pages exceeds the active window (`count > active`). The set-diff then produces more misses than there are evictable slots (`ne = active - kept`), so `s_evict[i]` for `i >= ne` reads uninitialized shared memory and copies to a wrong/garbage slot. This only triggers if the all-pages-full precondition (`unique == active_page_len`) is violated — an out-of-scope overflow case — but capping the union at the array capacity (PAGE_K) instead of `active` leaves the door open.
+Root Cause: The union dedup was capped at `PAGE_K` (buffer capacity) rather than `active` (the attended window), allowing `count > active` and thus `num_miss > |evict slots|`.
+Solution: Cap the union at `active`: `if (!found && count < active) s_sel[count++] = page;`. Under the precondition this is a no-op (`unique == active`); if the precondition is ever violated it makes truncation a deterministic first-seen cut and guarantees `num_miss = count - kept <= active - kept = ne`, so `s_evict` is never read out of bounds. Correctness for the in-scope case is unchanged.
+Constraints: Assumes one block per (batch, kv_head); `active <= PAGE_K`. The real overflow semantics are still out of scope (guarded upstream by the page-alignment fail-fast); this is purely an OOB-hardening.
+Validation Evidence: Codex review OOB caveat; 27 tests pass (11 fused + 16 two-stage regression) after the change; earlier memcheck/racecheck clean. Differential parity vs the two-stage oracle holds.
+Source Rounds: 0
+
 ## Lesson: hoisted-per-step-int32-length-lifecycle
 Lesson ID: BL-20260704-hoisted-length-lifecycle
 Scope: python/sglang/srt/layers/attention/sparseflashinfer_backend.py
