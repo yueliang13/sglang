@@ -1122,29 +1122,35 @@ class SparseFlashInferAttnBackend(AttentionBackend):
             layer_id=layer.layer_id,
         )
 
-        for batch_idx, req_pool_idx in enumerate(
-            forward_batch.req_pool_indices.tolist()
-        ):
-            sink_count = int(self.sparse_sink_lens[batch_idx].item())
-            topk_count = int(self.sparse_decode_lens[batch_idx].item())
-            prefill_count = int(self.sparse_prefill_lens[batch_idx].item())
-            seq_count = int(forward_batch.seq_lens[batch_idx].item())
-            recent_count = max(seq_count - prefill_count, 0)
-            attention_count = sink_count + topk_count + recent_count
-            logger.error(
-                "MHA HiSparse attention length summary: layer=%d req_pool_idx=%d "
-                "attention_sink=%d attention_topk=%d attention_recent=%d "
-                "attention_total=%d",
-                layer.layer_id,
-                int(req_pool_idx),
-                sink_count,
-                topk_count,
-                recent_count,
-                attention_count,
-            )
+        # for batch_idx, req_pool_idx in enumerate(
+        #     forward_batch.req_pool_indices.tolist()
+        # ):
+        #     sink_count = int(self.sparse_sink_lens[batch_idx].item())
+        #     topk_count = int(self.sparse_decode_lens[batch_idx].item())
+        #     prefill_count = int(self.sparse_prefill_lens[batch_idx].item())
+        #     seq_count = int(forward_batch.seq_lens[batch_idx].item())
+        #     recent_count = max(seq_count - prefill_count, 0)
+        #     attention_count = sink_count + topk_count + recent_count
+        #     logger.error(
+        #         "MHA HiSparse attention length summary: layer=%d req_pool_idx=%d "
+        #         "attention_sink=%d attention_topk=%d attention_recent=%d "
+        #         "attention_total=%d",
+        #         layer.layer_id,
+        #         int(req_pool_idx),
+        #         sink_count,
+        #         topk_count,
+        #         recent_count,
+        #         attention_count,
+        #     )
 
+        post_swap_events = [
+            torch.cuda.Event(enable_timing=True) for _ in range(3)
+        ]
+        post_swap_events[0].record()
         torch.cuda.synchronize()
+        post_swap_events[1].record()
         kv_buffer = forward_batch.token_to_kv_pool.get_kv_buffer(layer.layer_id)
+        post_swap_events[2].record()
         # logger.error(
         #     "MHA HiSparse KV buffer metadata: layer=%d k_shape=%s k_stride=%s "
         #     "k_dtype=%s v_shape=%s v_stride=%s v_dtype=%s",
@@ -1175,12 +1181,16 @@ class SparseFlashInferAttnBackend(AttentionBackend):
         )
         profile_events[4].record()
         profile_events[4].synchronize()
+        post_swap_events[2].synchronize()
 
         set_kv_ms = profile_events[0].elapsed_time(profile_events[1])
         top_k_ms = profile_events[1].elapsed_time(profile_events[2])
         swap_in_ms = profile_events[2].elapsed_time(profile_events[3])
         attention_ms = profile_events[3].elapsed_time(profile_events[4])
         total_ms = profile_events[0].elapsed_time(profile_events[4])
+        post_swap_sync_ms = post_swap_events[0].elapsed_time(post_swap_events[1])
+        post_swap_get_kv_ms = post_swap_events[1].elapsed_time(post_swap_events[2])
+        post_swap_total_ms = post_swap_events[0].elapsed_time(post_swap_events[2])
         logger.error(
             "MHA HiSparse forward_decode profile: layer=%d set_kv_ms=%.3f "
             "top_k_ms=%.3f swap_in_ms=%.3f attention_ms=%.3f total_ms=%.3f",
@@ -1190,6 +1200,14 @@ class SparseFlashInferAttnBackend(AttentionBackend):
             swap_in_ms,
             attention_ms,
             total_ms,
+        )
+        logger.error(
+            "MHA HiSparse post-swap profile: layer=%d sync_ms=%.3f "
+            "get_kv_buffer_ms=%.3f total_ms=%.3f",
+            layer.layer_id,
+            post_swap_sync_ms,
+            post_swap_get_kv_ms,
+            post_swap_total_ms,
         )
 
         return o.view(-1, layer.tp_q_head_num * layer.head_dim)
@@ -1291,7 +1309,7 @@ class SparseFlashInferAttnBackend(AttentionBackend):
         layer_id: int,
     ) -> dict[int, dict[str, int]]:
         """Load one layer's selected host KV into plan-stable device slots."""
-        profile_events = [torch.cuda.Event(enable_timing=True) for _ in range(3)]
+        profile_events = [torch.cuda.Event(enable_timing=True) for _ in range(6)]
         profile_events[0].record()
 
         host_k = coordinator.mem_pool_host.k_buffer[layer_id]
@@ -1327,82 +1345,85 @@ class SparseFlashInferAttnBackend(AttentionBackend):
             }
             swap_stats[req_idx] = req_stats
 
-        try:
-            headwise_tokens, missing_count = prepare_headwise_tokens_cuda(
-                top_k_result=top_k_result.to(torch.int32).contiguous(),
-                req_pool_indices=req_pool_indices,
-                sparse_lens=sparse_lens,
-                req_to_host_pool=coordinator.req_to_host_pool,
-                kv_head_num=kv_head_num,
-                block_size=256,
-            )
-        except Exception as exc:
-            logger.error(
-                "MHA HiSparse CUDA prepare failed, falling back to torch prepare: "
-                "layer=%d error=%s",
-                layer_id,
-                exc,
-            )
-            headwise_tokens = self._prepare_headwise_tokens_torch(
-                coordinator=coordinator,
-                req_pool_indices=req_pool_indices,
-                sparse_lens=sparse_lens,
-                top_k_result=top_k_result,
-                kv_head_num=kv_head_num,
-                q_per_kv_group=q_per_kv_group,
-                layer_id=layer_id,
-            )
-            missing_count = None
-
-        if missing_count is not None and torch.any(missing_count > 0):
-            bad_pos = torch.nonzero(missing_count > 0, as_tuple=False)[:16]
-            bad_values = missing_count[
-                bad_pos[:, 0], bad_pos[:, 1]
-            ].detach().cpu().tolist()
-            raise RuntimeError(
-                "Selected Top-K KV is not available in the host pool: "
-                f"layer={layer_id} bad_positions={bad_pos.tolist()} "
-                f"missing_count={bad_values}"
-            )
-        profile_events[1].record()
-
-        kv_pool_size = int(coordinator.mem_pool_device.size)
-        for batch_idx in range(batch_size):
-            req_idx = int(req_pool_indices[batch_idx].item())
-            selected_count = int(sparse_lens[batch_idx].item())
-            selected_head_tokens = headwise_tokens[batch_idx, :, :selected_count]
-            if torch.any(selected_head_tokens < 0):
-                bad_pos = torch.nonzero(
-                    selected_head_tokens < 0, as_tuple=False
-                )[:16]
-                raise RuntimeError(
-                    "MHA HiSparse swap-in did not fill all fixed Top-K slots: "
-                    f"layer={layer_id} req_pool_idx={req_idx} "
-                    f"selected_count={selected_count} bad_positions={bad_pos.tolist()}"
+        def prepare_headwise_tokens_for_token_path():
+            try:
+                headwise_tokens, missing_count = prepare_headwise_tokens_cuda(
+                    top_k_result=top_k_result.to(torch.int32).contiguous(),
+                    req_pool_indices=req_pool_indices,
+                    sparse_lens=sparse_lens,
+                    req_to_host_pool=coordinator.req_to_host_pool,
+                    kv_head_num=kv_head_num,
+                    block_size=256,
                 )
-            selected_device_locs = fixed_device_locs[
-                batch_idx, :, :selected_count
-            ]
-            invalid_device_locs = (
-                (selected_device_locs <= 0) | (selected_device_locs >= kv_pool_size)
-            )
-            if torch.any(invalid_device_locs):
-                bad_pos = torch.nonzero(invalid_device_locs, as_tuple=False)[:16]
-                bad_values = selected_device_locs[
+            except Exception as exc:
+                logger.error(
+                    "MHA HiSparse CUDA prepare failed, falling back to torch prepare: "
+                    "layer=%d error=%s",
+                    layer_id,
+                    exc,
+                )
+                headwise_tokens = self._prepare_headwise_tokens_torch(
+                    coordinator=coordinator,
+                    req_pool_indices=req_pool_indices,
+                    sparse_lens=sparse_lens,
+                    top_k_result=top_k_result,
+                    kv_head_num=kv_head_num,
+                    q_per_kv_group=q_per_kv_group,
+                    layer_id=layer_id,
+                )
+                missing_count = None
+
+            if missing_count is not None and torch.any(missing_count > 0):
+                bad_pos = torch.nonzero(missing_count > 0, as_tuple=False)[:16]
+                bad_values = missing_count[
                     bad_pos[:, 0], bad_pos[:, 1]
                 ].detach().cpu().tolist()
                 raise RuntimeError(
-                    "MHA HiSparse swap-in has invalid fixed device slots: "
-                    f"layer={layer_id} req_pool_idx={req_idx} "
-                    f"kv_pool_size={kv_pool_size} bad_positions={bad_pos.tolist()} "
-                    f"bad_values={bad_values}"
+                    "Selected Top-K KV is not available in the host pool: "
+                    f"layer={layer_id} bad_positions={bad_pos.tolist()} "
+                    f"missing_count={bad_values}"
                 )
+
+            kv_pool_size = int(coordinator.mem_pool_device.size)
+            for batch_idx in range(batch_size):
+                req_idx = int(req_pool_indices[batch_idx].item())
+                selected_count = int(sparse_lens[batch_idx].item())
+                selected_head_tokens = headwise_tokens[batch_idx, :, :selected_count]
+                if torch.any(selected_head_tokens < 0):
+                    bad_pos = torch.nonzero(
+                        selected_head_tokens < 0, as_tuple=False
+                    )[:16]
+                    raise RuntimeError(
+                        "MHA HiSparse swap-in did not fill all fixed Top-K slots: "
+                        f"layer={layer_id} req_pool_idx={req_idx} "
+                        f"selected_count={selected_count} bad_positions={bad_pos.tolist()}"
+                    )
+                selected_device_locs = fixed_device_locs[
+                    batch_idx, :, :selected_count
+                ]
+                invalid_device_locs = (selected_device_locs <= 0) | (
+                    selected_device_locs >= kv_pool_size
+                )
+                if torch.any(invalid_device_locs):
+                    bad_pos = torch.nonzero(invalid_device_locs, as_tuple=False)[:16]
+                    bad_values = selected_device_locs[
+                        bad_pos[:, 0], bad_pos[:, 1]
+                    ].detach().cpu().tolist()
+                    raise RuntimeError(
+                        "MHA HiSparse swap-in has invalid fixed device slots: "
+                        f"layer={layer_id} req_pool_idx={req_idx} "
+                        f"kv_pool_size={kv_pool_size} bad_positions={bad_pos.tolist()} "
+                        f"bad_values={bad_values}"
+                    )
+
+            return headwise_tokens
 
         item_size_bytes = host_k.shape[-1] * host_k.element_size()
         residency_skip_enabled = getattr(
             coordinator, "residency_skip_enabled", False
         )
         page_size = self.sparse_algorithm_runtime.config.page_size
+        profile_events[1].record()
         if residency_skip_enabled and page_size > 1:
             # Page-level residency (page_size > 1): keep page identity through the
             # union and set diff, expanding each miss page to its page_size token
@@ -1422,6 +1443,7 @@ class SparseFlashInferAttnBackend(AttentionBackend):
                 page_lens=(sparse_lens // page_size),
                 kv_head_num=kv_head_num,
             )
+            profile_events[2].record()
             topk_page_num = num_top_k // page_size
             residency_swap_in_pages_mha(
                 new_pages=headwise_pages,
@@ -1440,8 +1462,11 @@ class SparseFlashInferAttnBackend(AttentionBackend):
                 page_size=page_size,
                 counters=getattr(coordinator, "residency_counters", None),
             )
+            profile_events[3].record()
         elif residency_skip_enabled:
             # Token-level residency (page_size == 1): the already-verified path.
+            headwise_tokens = prepare_headwise_tokens_for_token_path()
+            profile_events[2].record()
             residency_swap_in_mha(
                 new_tokens=headwise_tokens,
                 resident_tokens=coordinator.req_fixed_topk_resident_token_positions[
@@ -1460,7 +1485,10 @@ class SparseFlashInferAttnBackend(AttentionBackend):
                 num_top_k=num_top_k,
                 counters=getattr(coordinator, "residency_counters", None),
             )
+            profile_events[3].record()
         else:
+            headwise_tokens = prepare_headwise_tokens_for_token_path()
+            profile_events[2].record()
             load_headwise_cache_to_device_buffer_mha(
                 top_k_tokens=headwise_tokens,
                 host_cache_locs=coordinator.req_to_host_pool,
@@ -1475,17 +1503,30 @@ class SparseFlashInferAttnBackend(AttentionBackend):
                 num_top_k=num_top_k,
                 block_size=128,
             )
-        profile_events[2].record()
-        profile_events[2].synchronize()
+            profile_events[3].record()
+        profile_events[4].record()
+        profile_events[4].synchronize()
+        profile_events[5].record()
+        profile_events[5].synchronize()
 
-        prepare_ms = profile_events[0].elapsed_time(profile_events[1])
-        kernel_ms = profile_events[1].elapsed_time(profile_events[2])
-        total_ms = profile_events[0].elapsed_time(profile_events[2])
+        setup_ms = profile_events[0].elapsed_time(profile_events[1])
+        prepare_ms = profile_events[1].elapsed_time(profile_events[2])
+        launch_to_record_ms = profile_events[2].elapsed_time(profile_events[3])
+        post_record_ms = profile_events[3].elapsed_time(profile_events[4])
+        sync_wait_ms = profile_events[4].elapsed_time(profile_events[5])
+        kernel_ms = profile_events[2].elapsed_time(profile_events[4])
+        total_ms = profile_events[0].elapsed_time(profile_events[5])
         logger.error(
-            "MHA HiSparse swap-in profile: layer=%d prepare_torch_ms=%.3f "
-            "swap_kernel_ms=%.3f total_ms=%.3f batch=%d kv_heads=%d top_k=%d",
+            "MHA HiSparse swap-in profile: layer=%d setup_ms=%.3f "
+            "prepare_ms=%.3f launch_to_record_ms=%.3f post_record_ms=%.3f "
+            "sync_wait_ms=%.3f swap_kernel_ms=%.3f total_ms=%.3f "
+            "batch=%d kv_heads=%d top_k=%d",
             layer_id,
+            setup_ms,
             prepare_ms,
+            launch_to_record_ms,
+            post_record_ms,
+            sync_wait_ms,
             kernel_ms,
             total_ms,
             batch_size,
